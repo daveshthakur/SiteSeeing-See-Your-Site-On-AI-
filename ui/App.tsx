@@ -53,6 +53,7 @@ import { ImproveView } from './views/ImproveView.tsx';
 import { MethodologyView } from './views/MethodologyView.tsx';
 import { RunView } from './views/RunView.tsx';
 import { SetupView } from './views/SetupView.tsx';
+import { SharedReportView } from './views/SharedReportView.tsx';
 import { SignInPage } from './views/SignInPage.tsx';
 
 const ACTIVE_PROJECT_STORAGE_KEY = 'sightline_active_project_id';
@@ -814,6 +815,11 @@ function SightlineWorkspace({
           {activeTab === 'reports' && (
             <ClientReportsView
               project={activeProject}
+              projectId={activeFsProjectDoc?.id ?? null}
+              isSignedIn={isSignedIn}
+              isMockMode={isMockMode}
+              getIdToken={async () => (user ? user.getIdToken() : null)}
+              onSignIn={handleSignIn}
               onExportJson={handleExportJson}
               onLoadMock={handleLoadMock}
               onGoToSetup={() => setActiveTab('setup')}
@@ -881,7 +887,7 @@ function SightlineWorkspace({
 }
 
 function SiteSeeingAppRouter() {
-  const { route, autoMock, tab, navigateToLanding, navigateToApp } = useHashRoute();
+  const { route, autoMock, tab, reportToken, navigateToLanding, navigateToApp } = useHashRoute();
   const {
     user,
     authReady,
@@ -950,7 +956,9 @@ function SiteSeeingAppRouter() {
 
   return (
     <>
-      {route === 'signin' ? (
+      {route === 'report' && reportToken ? (
+        <SharedReportView token={reportToken} onGoToLanding={navigateToLanding} />
+      ) : route === 'signin' ? (
         <SignInPage
           busy={authBusy}
           succeeded={signInSucceeded}

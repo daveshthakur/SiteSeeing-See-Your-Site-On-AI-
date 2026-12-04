@@ -153,4 +153,30 @@ describe('Group F — Secrets hygiene & client bundle isolation', () => {
     assert.match(envExample, /^APP_CHECK_ENFORCE="false"$/m);
     assert.doesNotMatch(envExample, /AIza[0-9A-Za-z_-]{20,}/);
   });
+
+  it('excludes developer tools and analysis debug panels from the production dist/ bundle', () => {
+    const distDir = path.join(ROOT_DIR, 'dist');
+    if (!fs.existsSync(distDir)) return;
+
+    const files = collectFiles(distDir, new Set());
+    const debugMarkers = ['phase1b-debug-heading', 'Developer tools', 'AnalysisDebugPanel'];
+    const violations: string[] = [];
+
+    for (const file of files) {
+      const rel = path.relative(ROOT_DIR, file);
+      const content = fs.readFileSync(file, 'utf8');
+      for (const marker of debugMarkers) {
+        if (content.includes(marker)) {
+          violations.push(`${rel}: contains dev-only marker "${marker}"`);
+        }
+      }
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      `Production bundle contains developer-only tooling:\n${violations.join('\n')}`
+    );
+  });
 });
+

@@ -18,13 +18,20 @@ import {
 } from '../../analysis/dashboard.ts';
 import type { SightlineProject } from '../../analysis/types.ts';
 import { buildRealityCheck, buildVarianceMeter } from '../../analysis/variance.ts';
+import type { PublicReportPayload } from '../../server/shareStore.ts';
 import { PlainTooltip } from '../components/PlainTooltip.tsx';
+import { ShareLinksCard } from '../components/ShareLinksCard.tsx';
 import { PrimaryActionButton } from '../components/TactileButtons.tsx';
 import { useToast } from '../components/ToastProvider.tsx';
 import { exportVisibilityReportPdf } from '../reports/exportReportPdf.ts';
 
 interface ClientReportsViewProps {
   project: SightlineProject;
+  projectId?: string | null;
+  isSignedIn?: boolean;
+  isMockMode?: boolean;
+  getIdToken?: () => Promise<string | null>;
+  onSignIn?: () => void;
   onExportJson: () => void;
   onLoadMock: () => void;
   onGoToSetup: () => void;
@@ -53,6 +60,11 @@ function downloadText(filename: string, content: string, mime: string) {
 
 export function ClientReportsView({
   project,
+  projectId = null,
+  isSignedIn = false,
+  isMockMode = false,
+  getIdToken,
+  onSignIn,
   onExportJson,
   onLoadMock,
   onGoToSetup,
@@ -540,6 +552,54 @@ export function ClientReportsView({
           hidden instructions, live search heuristics, and memory.
         </p>
       </div>
+
+      {/* Shareable Read-Only Links (hidden on print) */}
+      <ShareLinksCard
+        projectId={projectId}
+        isSignedIn={isSignedIn}
+        isMockMode={isMockMode}
+        getIdToken={getIdToken ?? (async () => null)}
+        onSignIn={onSignIn}
+        buildPayload={(): PublicReportPayload => ({
+          brandName: project.brand.name,
+          domain: project.brand.domain || '',
+          totalAnswers: report.totalAnswers,
+          generatedAt: new Date().toISOString(),
+          summarySentences: report.summarySentences,
+          byEngine: report.byEngine.map((e) => ({
+            engineLabel: e.engineLabel,
+            successes: e.mentionRate.successes,
+            total: e.mentionRate.total,
+            lowPct: Math.round(e.mentionWilson.low * 100),
+            highPct: Math.round(e.mentionWilson.high * 100),
+          })),
+          competitors: report.competitors.map((c) => ({
+            name: c.name,
+            isOwnBrand: c.isOwnBrand,
+            successes: c.mentionRate.successes,
+            total: c.mentionRate.total,
+            avgFirstPosition: c.avgFirstPosition,
+          })),
+          byPrompt: report.byPrompt.map((p) => {
+            const vRow = varianceRows.find((r) => r.promptId === p.promptId);
+            return {
+              promptText: p.promptText,
+              successes: p.mentionRate.successes,
+              total: p.mentionRate.total,
+              stability: vRow ? vRow.stabilityDisplay : p.stability,
+              coveredFactsCount: p.coveredFacts.length,
+              totalKeyFacts: p.totalKeyFacts,
+            };
+          }),
+          realityCheck:
+            realityCheck.eligibleCount > 0
+              ? {
+                  eligibleCount: realityCheck.eligibleCount,
+                  driftStatement: realityCheck.driftStatement,
+                }
+              : null,
+        })}
+      />
 
       {/* Collapsible Markdown Source Preview (hidden on print) */}
       <section className="print-hide rounded-[var(--radius-lg)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">

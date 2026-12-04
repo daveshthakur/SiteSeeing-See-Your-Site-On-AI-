@@ -21,6 +21,11 @@ import { createPageCheckRouter, type PageCheckRouterDeps } from './routes/pageCh
 import { reportsRouter } from './routes/reports.ts';
 import { runsRouter } from './routes/runs.ts';
 import {
+  createAuthenticatedSharesRouter,
+  createPublicSharesRouter,
+  type SharesRouterDeps,
+} from './routes/shares.ts';
+import {
   createCspReportHandler,
   createSecurityHeadersMiddleware,
   createStrictCorsMiddleware,
@@ -29,6 +34,7 @@ import {
   type StrictCorsOptions,
 } from './securityHeaders.ts';
 import { logSecurityEvent } from './securityLog.ts';
+import { serverShareStore } from './shareStore.ts';
 import { UrlGuardError } from './urlGuard.ts';
 import { createJsonBodyGuard, ValidationError } from './validation.ts';
 
@@ -40,6 +46,7 @@ export interface ApiAppDeps {
   strictCorsOptions?: StrictCorsOptions;
   cspReportCollector?: CspReportCollector;
   accountDeps?: AccountRouterDeps;
+  sharesDeps?: SharesRouterDeps;
   liveRunDeps?: LiveRunDeps;
   linkPreviewOptions?: LinkPreviewRouterOptions;
   pageCheckDeps?: PageCheckRouterDeps;
@@ -91,6 +98,11 @@ export function createApiApp(deps: ApiAppDeps = {}) {
   app.use('/api/link-preview', abuseGuard.middleware('linkPreview'), appCheckMiddleware);
   app.use('/api', createLinkPreviewRouter(deps.linkPreviewOptions));
 
+  // Server-only read-only public shared report endpoint (strict per-IP rate limit + noindex)
+  const activeShareStore = deps.sharesDeps?.shareStore ?? serverShareStore;
+  app.use('/api/public/reports', abuseGuard.middleware('publicReport'));
+  app.use('/api', createPublicSharesRouter({ ...deps.sharesDeps, shareStore: activeShareStore }));
+
   // -------------------------------------------------------------------------
   // Deny-by-default authentication barrier for ALL remaining /api/* routes
   // Every route below requires a cryptographically verified Firebase ID token,
@@ -120,8 +132,20 @@ export function createApiApp(deps: ApiAppDeps = {}) {
   app.use('/api', createPageCheckRouter({ verifyAuth, ...deps.pageCheckDeps }));
   app.use('/api', createAdvisorRouter({ verifyAuth, ...deps.advisorDeps }));
 
+  // Authenticated owner-only share link management (/api/shares)
+  app.use(
+    '/api',
+    createAuthenticatedSharesRouter({ ...deps.sharesDeps, shareStore: activeShareStore })
+  );
+
   // Authenticated account data deletion endpoint (DELETE /api/account/data)
-  app.use('/api', createAccountRouter(deps.accountDeps));
+  app.use(
+    '/api',
+    createAccountRouter({
+      deleteUserShares: (uid) => activeShareStore.deleteSharesByOwner(uid),
+      ...deps.accountDeps,
+    })
+  );
 
   // Authenticated per-user scoped legacy workspace endpoints
   app.use('/api', brandRouter);
