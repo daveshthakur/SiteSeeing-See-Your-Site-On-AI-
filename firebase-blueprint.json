@@ -1,0 +1,474 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Authenticated Sightline user profile isolated to the owning user.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user who owns this profile."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Display name from Google Sign-In."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 0,
+          "maxLength": 254,
+          "description": "Private email address from Google Sign-In."
+        },
+        "photoURL": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048,
+          "description": "Optional avatar URL from Google Sign-In."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["ownerUid", "displayName", "email", "photoURL", "createdAt", "updatedAt"]
+    },
+    "DailyQuota": {
+      "title": "DailyQuota",
+      "description": "Server-managed per-user UTC daily live Gemini answer usage counter under users/{uid}/quota/{dateUtc}. Direct client writes are denied.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "dateUtc": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "UTC date key in YYYY-MM-DD format."
+        },
+        "liveAnswersUsed": {
+          "type": "number",
+          "description": "Monotonically increasing count of live answers generated today."
+        },
+        "dailyCap": {
+          "type": "number",
+          "description": "Configured DAILY_LIVE_ANSWER_CAP snapshot."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when usage was last recorded."
+        }
+      },
+      "required": ["ownerUid", "dateUtc", "liveAnswersUsed", "dailyCap", "updatedAt"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "AI visibility workspace project storing brand identity, key facts, and tracked competitors.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the project owner."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Project title displayed in the project list."
+        },
+        "brandName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Primary canonical brand name analyzed in answers."
+        },
+        "aliases": {
+          "type": "array",
+          "description": "Bounded list (max 20) of brand alias strings."
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 255,
+          "description": "Normalized canonical brand domain."
+        },
+        "keyFacts": {
+          "type": "array",
+          "description": "Bounded list (max 6) of short key fact phrases."
+        },
+        "competitors": {
+          "type": "array",
+          "description": "Bounded list (max 5) of competitor objects ({ id, name, domain })."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was last updated."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "name",
+        "brandName",
+        "aliases",
+        "domain",
+        "keyFacts",
+        "competitors",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Prompt": {
+      "title": "Prompt",
+      "description": "Target customer prompt belonging to a specific Sightline project.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document ID of the parent project."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "Question customers ask AI assistants."
+        },
+        "intent": {
+          "type": "string",
+          "enum": ["discovery", "comparison", "brand_check", "use_case"],
+          "description": "Prompt intent category."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the prompt was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the prompt was last updated."
+        }
+      },
+      "required": ["ownerUid", "projectId", "text", "intent", "createdAt", "updatedAt"]
+    },
+    "Answer": {
+      "title": "Answer",
+      "description": "Captured raw AI assistant answer with provenance mode and extracted URLs.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document ID of the parent project."
+        },
+        "promptId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document ID of the associated prompt."
+        },
+        "promptText": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "Snapshot of the prompt text at capture time."
+        },
+        "engine": {
+          "type": "string",
+          "enum": ["ChatGPT", "Claude", "Perplexity", "Gemini", "Google AI Overview", "Other"],
+          "description": "Assistant engine label."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["live_web", "model_memory", "pasted"],
+          "description": "Answer provenance mode."
+        },
+        "sampleNumber": {
+          "type": "number",
+          "description": "1-indexed sample counter for this prompt and engine."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20000,
+          "description": "Full verbatim AI answer text (20 KB cap)."
+        },
+        "urls": {
+          "type": "array",
+          "description": "Bounded list (max 50) of extracted URLs."
+        },
+        "batchId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "Optional run or import batch identifier."
+        },
+        "note": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "Optional user provenance note."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the answer was saved."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "projectId",
+        "promptId",
+        "promptText",
+        "engine",
+        "mode",
+        "sampleNumber",
+        "text",
+        "urls",
+        "batchId",
+        "note",
+        "createdAt"
+      ]
+    },
+    "FeatureDailyQuota": {
+      "title": "FeatureDailyQuota",
+      "description": "Server-managed per-user US Pacific daily counters for Page Check, PageSpeed Insights, and Advisor messages under users/{uid}/featureQuota/{dateKey}. Direct client writes are denied.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dateKey": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "pageChecksUsed": { "type": "number" },
+        "psiChecksUsed": { "type": "number" },
+        "advisorMessagesUsed": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "dateKey",
+        "pageChecksUsed",
+        "psiChecksUsed",
+        "advisorMessagesUsed",
+        "updatedAt"
+      ]
+    },
+    "PageCheck": {
+      "title": "PageCheck",
+      "description": "Immutable deterministic HTML audit snapshot and optional Lighthouse lab data saved under projects/{projectId}/pageChecks/{checkId}.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 2048,
+          "pattern": "^https?://.+"
+        },
+        "host": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "highCount": { "type": "number" },
+        "mediumCount": { "type": "number" },
+        "lowCount": { "type": "number" },
+        "passedCount": { "type": "number" },
+        "wordCount": { "type": "number" },
+        "internalLinkCount": { "type": "number" },
+        "imageAltPercent": { "type": "number" },
+        "hasRobotsTxt": { "type": "boolean" },
+        "hasSitemapXml": { "type": "boolean" },
+        "jsonLdTypes": { "type": "array" },
+        "bodyExcerpt": { "type": "string", "minLength": 0, "maxLength": 220 },
+        "findings": { "type": "array" },
+        "lighthouse": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "projectId",
+        "url",
+        "host",
+        "highCount",
+        "mediumCount",
+        "lowCount",
+        "passedCount",
+        "wordCount",
+        "internalLinkCount",
+        "imageAltPercent",
+        "hasRobotsTxt",
+        "hasSitemapXml",
+        "jsonLdTypes",
+        "bodyExcerpt",
+        "findings",
+        "lighthouse",
+        "createdAt"
+      ]
+    },
+    "AdvisorTurn": {
+      "title": "AdvisorTurn",
+      "description": "Grounded Advisor conversation turn saved under projects/{projectId}/advisorTurns/{turnId} (capped to last 4 turns).",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userMessage": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "assistantText": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "source": { "type": "string", "enum": ["gemini", "fallback"] },
+        "citedEvidenceIds": { "type": "array" },
+        "fallbackReason": { "type": "string", "minLength": 0, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "projectId",
+        "userMessage",
+        "assistantText",
+        "source",
+        "citedEvidenceIds",
+        "fallbackReason",
+        "createdAt"
+      ]
+    },
+    "SharedReport": {
+      "title": "SharedReport",
+      "description": "Server-only public share link snapshot keyed by a high-entropy token. Direct client reads and writes are denied.",
+      "type": "object",
+      "properties": {
+        "token": { "type": "string", "minLength": 22, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "revokedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["token", "ownerUid", "projectId", "createdAt"]
+    },
+    "Lead": {
+      "title": "Lead",
+      "description": "Server-only inbound lead submission record. Direct client reads and writes are denied.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "name": { "type": "string", "maxLength": 120 },
+        "company": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Private per-user profile document; strictly owner-only read and write."
+    },
+    "/users/{userId}/quota/{dateUtc}": {
+      "schema": { "$ref": "#/entities/DailyQuota" },
+      "description": "Server-managed per-user UTC daily live answer quota tracker; client read-only get, all client writes and list denied."
+    },
+    "/users/{userId}/featureQuota/{dateKey}": {
+      "schema": { "$ref": "#/entities/FeatureDailyQuota" },
+      "description": "Server-managed per-user US Pacific daily counters for Page Check, PageSpeed Insights, and Advisor messages; client read-only get, all client writes and list denied."
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "User-owned Sightline projects containing brand setup, key facts, and competitors."
+    },
+    "/projects/{projectId}/pageChecks/{checkId}": {
+      "schema": { "$ref": "#/entities/PageCheck" },
+      "description": "Owner-only deterministic Page Check snapshots inside a user-owned project."
+    },
+    "/projects/{projectId}/advisorTurns/{turnId}": {
+      "schema": { "$ref": "#/entities/AdvisorTurn" },
+      "description": "Owner-only Advisor chat turns inside a user-owned project."
+    },
+    "/prompts/{promptId}": {
+      "schema": { "$ref": "#/entities/Prompt" },
+      "description": "Target prompts linked to a user-owned project."
+    },
+    "/answers/{answerId}": {
+      "schema": { "$ref": "#/entities/Answer" },
+      "description": "Raw AI answers linked to a user-owned project and prompt (20 KB text cap)."
+    },
+    "/sharedReports/{token}": {
+      "schema": { "$ref": "#/entities/SharedReport" },
+      "description": "Server-only shared report snapshots; all direct client reads and writes are denied."
+    },
+    "/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/Lead" },
+      "description": "Server-only inbound leads; all direct client reads and writes are denied."
+    }
+  }
+}

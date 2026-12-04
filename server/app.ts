@@ -1,0 +1,226 @@
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { DailyLiveCapError } from '../engines/budget.ts';
+import { EngineConfigError } from '../engines/gemini.ts';
+import { AppCheckError, createAppCheckMiddleware, type AppCheckDeps } from './appCheck.ts';
+import {
+  AuthError,
+  requireFirebaseAuth,
+  verifyFirebaseIdToken,
+  type VerifyAuthFn,
+} from './firebaseAuth.ts';
+import { FirestoreRestError } from './firestoreRest.ts';
+import { AbuseGuard } from './rateLimiter.ts';
+import { createAccountRouter, type AccountRouterDeps } from './routes/account.ts';
+import { createAdvisorRouter, type AdvisorRouterDeps } from './routes/advisor.ts';
+import { brandRouter } from './routes/brand.ts';
+import { budgetRouter } from './routes/budget.ts';
+import { fixesRouter } from './routes/fixes.ts';
+import { createLinkPreviewRouter, type LinkPreviewRouterOptions } from './routes/linkPreview.ts';
+import { createLiveRunRouter, type LiveRunDeps } from './routes/liveRun.ts';
+import { createPageCheckRouter, type PageCheckRouterDeps } from './routes/pageCheck.ts';
+import { reportsRouter } from './routes/reports.ts';
+import { runsRouter } from './routes/runs.ts';
+import {
+  createCspReportHandler,
+  createSecurityHeadersMiddleware,
+  createStrictCorsMiddleware,
+  CspReportCollector,
+  type SecurityHeadersOptions,
+  type StrictCorsOptions,
+} from './securityHeaders.ts';
+import { logSecurityEvent } from './securityLog.ts';
+import { UrlGuardError } from './urlGuard.ts';
+import { createJsonBodyGuard, ValidationError } from './validation.ts';
+
+export interface ApiAppDeps {
+  verifyAuth?: VerifyAuthFn;
+  abuseGuard?: AbuseGuard;
+  appCheckDeps?: AppCheckDeps;
+  securityHeadersOptions?: SecurityHeadersOptions;
+  strictCorsOptions?: StrictCorsOptions;
+  cspReportCollector?: CspReportCollector;
+  accountDeps?: AccountRouterDeps;
+  liveRunDeps?: LiveRunDeps;
+  linkPreviewOptions?: LinkPreviewRouterOptions;
+  pageCheckDeps?: PageCheckRouterDeps;
+  advisorDeps?: AdvisorRouterDeps;
+}
+
+export function createApiApp(deps: ApiAppDeps = {}) {
+  const app = express();
+  app.disable('x-powered-by');
+  // Trust the single Cloud Run / Google Front End reverse proxy hop so req.ip cannot be spoofed
+  app.set('trust proxy', 1);
+
+  const verifyAuth = deps.verifyAuth ?? verifyFirebaseIdToken;
+  const abuseGuard = deps.abuseGuard ?? new AbuseGuard();
+  const appCheckMiddleware = createAppCheckMiddleware(deps.appCheckDeps);
+  const cspReportCollector = deps.cspReportCollector ?? new CspReportCollector();
+
+  // Apply browser & transport security headers (CSP Report-Only by default, HSTS, nosniff, Referrer-Policy, Permissions-Policy, X-Robots-Tag on public report paths)
+  app.use(createSecurityHeadersMiddleware(deps.securityHeadersOptions));
+
+  // Enforce strict own-origin CORS across all /api/* routes (rejects cross-origin requests)
+  app.use('/api', createStrictCorsMiddleware(deps.strictCorsOptions));
+
+  // Count-only CSP violation collector (accepts application/csp-report and application/reports+json, capped at 16 KB)
+  app.post(
+    '/api/csp-report',
+    abuseGuard.middleware('health'),
+    express.json({
+      type: ['application/csp-report', 'application/json', 'application/reports+json'],
+      limit: '16kb',
+    }),
+    createCspReportHandler(cspReportCollector)
+  );
+
+  // Enforce a 100 KB JSON request body limit across all remaining endpoints
+  app.use(express.json({ limit: '100kb', strict: true }));
+
+  // Reject non-object JSON bodies and prototype-pollution keys on all API write routes
+  app.use('/api', createJsonBodyGuard());
+
+  // -------------------------------------------------------------------------
+  // Explicit public (signed-out) API allowlist (rate-limited per IP)
+  // -------------------------------------------------------------------------
+  app.get('/api/health', abuseGuard.middleware('health'), (_req, res) => {
+    res.json({ ok: true, product: 'SiteSeeing' });
+  });
+
+  // SSRF-hardened link preview metadata endpoint (strict IP rate-limited public preview)
+  app.use('/api/link-preview', abuseGuard.middleware('linkPreview'), appCheckMiddleware);
+  app.use('/api', createLinkPreviewRouter(deps.linkPreviewOptions));
+
+  // -------------------------------------------------------------------------
+  // Deny-by-default authentication barrier for ALL remaining /api/* routes
+  // Every route below requires a cryptographically verified Firebase ID token,
+  // optional App Check verification (when APP_CHECK_ENFORCE=true), and per-IP +
+  // per-user rate limiting with temporary cooldowns on repeated cap hits.
+  // -------------------------------------------------------------------------
+  app.use(
+    '/api',
+    requireFirebaseAuth(verifyAuth),
+    appCheckMiddleware,
+    abuseGuard.middleware('standard')
+  );
+
+  // Strictest per-IP + per-user limits on Gemini-calling and outbound page-fetch endpoints
+  const geminiRateLimit = abuseGuard.middleware('gemini');
+  const pageCheckRateLimit = abuseGuard.middleware('pageCheck');
+  app.post('/api/run', geminiRateLimit);
+  app.post('/api/ask-live', geminiRateLimit);
+  app.post('/api/advisor', geminiRateLimit);
+  app.post('/api/runs', geminiRateLimit);
+  app.post('/api/runs/:id/retry', geminiRateLimit);
+  app.post('/api/page-check', pageCheckRateLimit);
+
+  // Authenticated Gemini Flash live-run & per-user quota endpoints
+  app.use('/api', createLiveRunRouter({ verifyAuth, ...deps.liveRunDeps }));
+  // Authenticated Page Check & Hybrid Advisor endpoints
+  app.use('/api', createPageCheckRouter({ verifyAuth, ...deps.pageCheckDeps }));
+  app.use('/api', createAdvisorRouter({ verifyAuth, ...deps.advisorDeps }));
+
+  // Authenticated account data deletion endpoint (DELETE /api/account/data)
+  app.use('/api', createAccountRouter(deps.accountDeps));
+
+  // Authenticated per-user scoped legacy workspace endpoints
+  app.use('/api', brandRouter);
+  app.use('/api', runsRouter);
+  app.use('/api', fixesRouter);
+  app.use('/api', budgetRouter);
+  app.use('/api', reportsRouter);
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof AuthError) {
+      logSecurityEvent('auth_failure', {
+        code: 'AUTH_REQUIRED',
+        status: err.statusCode,
+        route: req.path,
+      });
+      res.status(err.statusCode).json({ error: err.message, code: 'AUTH_REQUIRED' });
+      return;
+    }
+    if (err instanceof AppCheckError) {
+      logSecurityEvent('app_check_failure', {
+        code: 'APP_CHECK_REQUIRED',
+        status: err.statusCode,
+        route: req.path,
+      });
+      res.status(err.statusCode).json({ error: err.message, code: 'APP_CHECK_REQUIRED' });
+      return;
+    }
+    if (
+      typeof err === 'object' &&
+      err !== null &&
+      ((err as { type?: string }).type === 'entity.too.large' ||
+        (err as { status?: number }).status === 413)
+    ) {
+      res.status(413).json({
+        error: 'Request payload is too large. Keep JSON requests under 100 KB.',
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+      return;
+    }
+    if (
+      err instanceof SyntaxError &&
+      typeof (err as { status?: number }).status === 'number' &&
+      (err as { status?: number }).status === 400
+    ) {
+      res.status(400).json({ error: 'Malformed JSON request body.', code: 'INVALID_JSON' });
+      return;
+    }
+    if (err instanceof UrlGuardError) {
+      logSecurityEvent('blocked_url', {
+        code: err.code,
+        status: err.statusCode,
+        route: req.path,
+      });
+      res.status(err.statusCode).json({ error: err.message, code: err.code });
+      return;
+    }
+    if (err instanceof FirestoreRestError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    if (err instanceof ValidationError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    if (err instanceof DailyLiveCapError) {
+      res.locals.capLimitHit = true;
+      logSecurityEvent('cap_limit_hit', {
+        code: 'DAILY_LIVE_CAP_REACHED',
+        status: err.statusCode,
+        route: req.path,
+      });
+      res.status(err.statusCode).json({
+        error: err.message,
+        code: 'DAILY_LIVE_CAP_REACHED',
+        budget: err.budget,
+        neededCalls: err.neededCalls,
+      });
+      return;
+    }
+    if (err instanceof EngineConfigError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    // Never log raw error messages (which may contain upstream URLs/tokens) or send stack traces to clients
+    logSecurityEvent('server_error', {
+      code: err instanceof Error ? err.name : 'UNKNOWN_ERROR',
+      status: 500,
+      route: req.path,
+    });
+    res.status(500).json({
+      error: 'Unexpected server error while processing your request.',
+      code: 'INTERNAL_ERROR',
+    });
+  });
+
+  return app;
+}
+

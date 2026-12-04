@@ -1,0 +1,514 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all reads and writes by default unless explicitly permitted below.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global hardened helper primitives
+    // -------------------------------------------------------------------------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateId(dateUtc) {
+      return dateUtc is string && dateUtc.size() == 10 && dateUtc.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidHttpUrl(url) {
+      return url is string && url.size() >= 8 && url.size() <= 2048 && url.matches('^https?://.+');
+    }
+
+    function ownsProject(projectId) {
+      return exists(/databases/$(database)/documents/projects/$(projectId))
+        && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerUid == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity validation blueprints (called on both create and update)
+    // -------------------------------------------------------------------------
+
+    function isValidUser(data, userId) {
+      return data.keys().hasAll([
+          'ownerUid', 'displayName', 'email', 'photoURL', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'displayName', 'email', 'photoURL', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerUid is string
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.ownerUid == userId
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.email is string && data.email.size() <= 254
+        && data.photoURL is string && (data.photoURL == '' || isValidHttpUrl(data.photoURL))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'name', 'brandName', 'aliases', 'domain',
+          'keyFacts', 'competitors', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'name', 'brandName', 'aliases', 'domain',
+          'keyFacts', 'competitors', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerUid is string
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.brandName is string && data.brandName.size() <= 120
+        && data.aliases is list
+        && data.aliases.size() <= 20
+        && (data.aliases.size() == 0 || (data.aliases[0] is string && data.aliases[0].size() <= 120))
+        && data.domain is string && data.domain.size() <= 255
+        && data.keyFacts is list
+        && data.keyFacts.size() <= 6
+        && (data.keyFacts.size() == 0 || (data.keyFacts[0] is string && data.keyFacts[0].size() <= 240))
+        && data.competitors is list
+        && data.competitors.size() <= 5
+        && (
+          data.competitors.size() == 0
+          || (
+            data.competitors[0] is map
+            && data.competitors[0].keys().hasAll(['id', 'name', 'domain'])
+            && data.competitors[0].keys().hasOnly(['id', 'name', 'domain'])
+            && data.competitors[0].id is string && data.competitors[0].id.size() <= 128
+            && data.competitors[0].name is string && data.competitors[0].name.size() <= 120
+            && data.competitors[0].domain is string && data.competitors[0].domain.size() <= 255
+          )
+        )
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLighthouse(lh) {
+      return lh == null
+        || (
+          lh is map
+          && lh.keys().hasAll([
+            'status', 'label', 'message', 'fetchedAt',
+            'performance', 'accessibility', 'seo', 'opportunities'
+          ])
+          && lh.keys().hasOnly([
+            'status', 'label', 'message', 'fetchedAt',
+            'performance', 'accessibility', 'seo', 'opportunities'
+          ])
+          && lh.status in ['ok', 'unavailable', 'cap_reached']
+          && lh.label is string && lh.label.size() <= 80
+          && lh.message is string && lh.message.size() <= 240
+          && lh.fetchedAt is string && lh.fetchedAt.size() <= 64
+          && (lh.performance == null || (lh.performance is int && lh.performance >= 0 && lh.performance <= 100))
+          && (lh.accessibility == null || (lh.accessibility is int && lh.accessibility >= 0 && lh.accessibility <= 100))
+          && (lh.seo == null || (lh.seo is int && lh.seo >= 0 && lh.seo <= 100))
+          && lh.opportunities is list
+          && lh.opportunities.size() <= 3
+          && (
+            lh.opportunities.size() == 0
+            || (
+              lh.opportunities[0] is map
+              && lh.opportunities[0].keys().hasAll(['title', 'detail'])
+              && lh.opportunities[0].keys().hasOnly(['title', 'detail'])
+              && lh.opportunities[0].title is string && lh.opportunities[0].title.size() <= 140
+              && lh.opportunities[0].detail is string && lh.opportunities[0].detail.size() <= 180
+            )
+          )
+        );
+    }
+
+    function isValidPageCheck(data, projectId) {
+      return data.keys().hasAll([
+          'ownerUid', 'projectId', 'url', 'host',
+          'highCount', 'mediumCount', 'lowCount', 'passedCount',
+          'wordCount', 'internalLinkCount', 'imageAltPercent',
+          'hasRobotsTxt', 'hasSitemapXml', 'jsonLdTypes',
+          'bodyExcerpt', 'findings', 'lighthouse', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'projectId', 'url', 'host',
+          'highCount', 'mediumCount', 'lowCount', 'passedCount',
+          'wordCount', 'internalLinkCount', 'imageAltPercent',
+          'hasRobotsTxt', 'hasSitemapXml', 'jsonLdTypes',
+          'bodyExcerpt', 'findings', 'lighthouse', 'createdAt'
+        ])
+        && data.ownerUid is string
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.projectId is string
+        && isValidId(data.projectId)
+        && data.projectId == projectId
+        && isValidHttpUrl(data.url)
+        && data.host is string && data.host.size() >= 1 && data.host.size() <= 255
+        && data.highCount is int && data.highCount >= 0 && data.highCount <= 100
+        && data.mediumCount is int && data.mediumCount >= 0 && data.mediumCount <= 100
+        && data.lowCount is int && data.lowCount >= 0 && data.lowCount <= 100
+        && data.passedCount is int && data.passedCount >= 0 && data.passedCount <= 100
+        && data.wordCount is int && data.wordCount >= 0 && data.wordCount <= 500000
+        && data.internalLinkCount is int && data.internalLinkCount >= 0 && data.internalLinkCount <= 50000
+        && (data.imageAltPercent == null || (data.imageAltPercent is int && data.imageAltPercent >= 0 && data.imageAltPercent <= 100))
+        && data.hasRobotsTxt is bool
+        && data.hasSitemapXml is bool
+        && data.jsonLdTypes is list
+        && data.jsonLdTypes.size() <= 20
+        && (data.jsonLdTypes.size() == 0 || (data.jsonLdTypes[0] is string && data.jsonLdTypes[0].size() <= 60))
+        && data.bodyExcerpt is string && data.bodyExcerpt.size() <= 220
+        && data.findings is list
+        && data.findings.size() <= 25
+        && (
+          data.findings.size() == 0
+          || (
+            data.findings[0] is map
+            && data.findings[0].keys().hasAll([
+              'id', 'ruleKey', 'category', 'title', 'severity',
+              'passed', 'whatWeSaw', 'whyItMatters', 'suggestedFix', 'isHeuristic'
+            ])
+            && data.findings[0].keys().hasOnly([
+              'id', 'ruleKey', 'category', 'title', 'severity',
+              'passed', 'whatWeSaw', 'whyItMatters', 'suggestedFix', 'isHeuristic'
+            ])
+            && data.findings[0].id is string && data.findings[0].id.size() <= 64
+            && data.findings[0].ruleKey is string && data.findings[0].ruleKey.size() <= 64
+            && data.findings[0].category in ['content', 'technical', 'structured_data']
+            && data.findings[0].title is string && data.findings[0].title.size() <= 120
+            && data.findings[0].severity in ['High', 'Medium', 'Low']
+            && data.findings[0].passed is bool
+            && data.findings[0].whatWeSaw is string && data.findings[0].whatWeSaw.size() <= 300
+            && data.findings[0].whyItMatters is string && data.findings[0].whyItMatters.size() <= 300
+            && data.findings[0].suggestedFix is string && data.findings[0].suggestedFix.size() <= 300
+            && data.findings[0].isHeuristic is bool
+          )
+        )
+        && isValidLighthouse(data.lighthouse)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAdvisorTurn(data, projectId) {
+      return data.keys().hasAll([
+          'ownerUid', 'projectId', 'userMessage', 'assistantText',
+          'source', 'citedEvidenceIds', 'fallbackReason', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'projectId', 'userMessage', 'assistantText',
+          'source', 'citedEvidenceIds', 'fallbackReason', 'createdAt'
+        ])
+        && data.ownerUid is string
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.projectId is string
+        && isValidId(data.projectId)
+        && data.projectId == projectId
+        && data.userMessage is string && data.userMessage.size() >= 1 && data.userMessage.size() <= 600
+        && data.assistantText is string && data.assistantText.size() >= 1 && data.assistantText.size() <= 4000
+        && data.source in ['gemini', 'fallback']
+        && data.citedEvidenceIds is list
+        && data.citedEvidenceIds.size() <= 20
+        && (data.citedEvidenceIds.size() == 0 || (data.citedEvidenceIds[0] is string && data.citedEvidenceIds[0].size() <= 16))
+        && data.fallbackReason is string && data.fallbackReason.size() <= 300
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPrompt(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'projectId', 'text', 'intent', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'projectId', 'text', 'intent', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerUid is string
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.projectId is string
+        && isValidId(data.projectId)
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 400
+        && data.intent in ['discovery', 'comparison', 'brand_check', 'use_case']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAnswer(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'projectId', 'promptId', 'promptText', 'engine',
+          'mode', 'sampleNumber', 'text', 'urls', 'batchId', 'note', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid', 'projectId', 'promptId', 'promptText', 'engine',
+          'mode', 'sampleNumber', 'text', 'urls', 'batchId', 'note', 'createdAt'
+        ])
+        && data.ownerUid is string
+        && isValidId(data.ownerUid)
+        && data.ownerUid == request.auth.uid
+        && data.projectId is string
+        && isValidId(data.projectId)
+        && data.promptId is string
+        && isValidId(data.promptId)
+        && data.promptText is string && data.promptText.size() >= 1 && data.promptText.size() <= 400
+        && data.engine in ['ChatGPT', 'Claude', 'Perplexity', 'Gemini', 'Google AI Overview', 'Other']
+        && data.mode in ['live_web', 'model_memory', 'pasted']
+        && data.sampleNumber is int && data.sampleNumber >= 1 && data.sampleNumber <= 1000
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 20000
+        && data.urls is list
+        && data.urls.size() <= 50
+        && (data.urls.size() == 0 || isValidHttpUrl(data.urls[0]))
+        && data.batchId is string && data.batchId.size() <= 128
+        && data.note is string && data.note.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /users/{userId} — strictly private per-user PII profile
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && (resource == null || existing().ownerUid == request.auth.uid);
+
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUser(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUser(incoming(), userId)
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'email', 'photoURL', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && existing().ownerUid == request.auth.uid;
+
+      // Subcollection: /users/{userId}/quota/{dateUtc} — server-managed daily live answer counter (client writes denied)
+      match /quota/{dateUtc} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidDateId(dateUtc)
+          && userId == request.auth.uid
+          && (resource == null || existing().ownerUid == request.auth.uid);
+
+        allow list, create, update, delete: if false;
+      }
+
+      // Subcollection: /users/{userId}/featureQuota/{dateKey} — server-managed daily Page Check / PSI / Advisor counters (client writes denied)
+      match /featureQuota/{dateKey} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidDateId(dateKey)
+          && userId == request.auth.uid
+          && (resource == null || existing().ownerUid == request.auth.uid);
+
+        allow list, create, update, delete: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /projects/{projectId} — user-owned brand visibility workspaces
+    // -------------------------------------------------------------------------
+    match /projects/{projectId} {
+      allow get: if isSignedIn()
+        && isValidId(projectId)
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Rename project
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+          // Action: Update brand setup fields
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'brandName', 'aliases', 'domain', 'keyFacts', 'competitors', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(projectId)
+        && existing().ownerUid == request.auth.uid;
+
+      // Subcollection: /projects/{projectId}/pageChecks/{checkId} — owner-only immutable HTML check snapshots
+      match /pageChecks/{checkId} {
+        allow get: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(checkId)
+          && existing().ownerUid == request.auth.uid;
+
+        allow list: if isSignedIn()
+          && isValidId(projectId)
+          && existing().ownerUid == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(checkId)
+          && isValidPageCheck(incoming(), projectId)
+          && incoming().createdAt == request.time
+          && ownsProject(projectId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(checkId)
+          && existing().ownerUid == request.auth.uid;
+      }
+
+      // Subcollection: /projects/{projectId}/advisorTurns/{turnId} — owner-only Advisor chat turns
+      match /advisorTurns/{turnId} {
+        allow get: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(turnId)
+          && existing().ownerUid == request.auth.uid;
+
+        allow list: if isSignedIn()
+          && isValidId(projectId)
+          && existing().ownerUid == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(turnId)
+          && isValidAdvisorTurn(incoming(), projectId)
+          && incoming().createdAt == request.time
+          && ownsProject(projectId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(turnId)
+          && existing().ownerUid == request.auth.uid;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /prompts/{promptId} — target prompts inside an owned project
+    // -------------------------------------------------------------------------
+    match /prompts/{promptId} {
+      allow get: if isSignedIn()
+        && isValidId(promptId)
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(promptId)
+        && isValidPrompt(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsProject(incoming().projectId);
+
+      allow update: if isVerifiedUser()
+        && isValidId(promptId)
+        && isValidPrompt(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().projectId == existing().projectId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'text', 'intent', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(promptId)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /answers/{answerId} — raw captured answers inside an owned project
+    // -------------------------------------------------------------------------
+    match /answers/{answerId} {
+      allow get: if isSignedIn()
+        && isValidId(answerId)
+        && existing().ownerUid == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(answerId)
+        && isValidAnswer(incoming())
+        && incoming().createdAt == request.time
+        && ownsProject(incoming().projectId);
+
+      allow update: if isVerifiedUser()
+        && isValidId(answerId)
+        && isValidAnswer(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().projectId == existing().projectId
+        && incoming().promptId == existing().promptId
+        && incoming().createdAt == existing().createdAt
+        && (
+          // Action: Sync prompt text snapshot when parent prompt is edited
+          incoming().diff(existing()).affectedKeys().hasOnly(['promptText'])
+          // Action: Edit provenance note
+          || incoming().diff(existing()).affectedKeys().hasOnly(['note'])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(answerId)
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /sharedReports/{token} — server-only public share links (no direct client access)
+    // -------------------------------------------------------------------------
+    match /sharedReports/{token} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /leads/{leadId} — server-only lead submissions (no direct client access)
+    // -------------------------------------------------------------------------
+    match /leads/{leadId} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "Sightline",
+  "description": "An honest, evidence-first AI visibility analyzer that shows brands what AI assistants say about them using raw counts and verifiable answers, then turns gaps into trackable fixes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
