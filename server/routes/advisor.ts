@@ -30,6 +30,11 @@ import {
   SlidingWindowRateLimiter,
   TtlCache,
 } from '../globalLimits.ts';
+import {
+  GlobalCircuitBreakerError,
+  serverGlobalCircuitBreaker,
+  type GlobalCircuitBreaker,
+} from '../globalCircuitBreaker.ts';
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const MAX_MESSAGE_CHARS = 600;
@@ -49,6 +54,7 @@ interface CachedAdvisorReply {
 export interface AdvisorRouterDeps {
   verifyAuth?: (authHeader: string | undefined) => Promise<VerifiedFirebaseUser>;
   createStore?: (idToken: string) => FeatureDStore;
+  globalCircuitBreaker?: GlobalCircuitBreaker;
   generateFn?: AdvisorGenerateFn;
   advisorDailyCap?: number;
   globalCeilingTracker?: GlobalDailyCeilingTracker;
@@ -214,6 +220,7 @@ export function createAdvisorRouter(deps: AdvisorRouterDeps = {}): Router {
 
   const verifyAuth = deps.verifyAuth ?? verifyFirebaseIdToken;
   const createStore = deps.createStore ?? createFeatureDFirestoreStore;
+  const circuitBreaker = deps.globalCircuitBreaker ?? serverGlobalCircuitBreaker;
   const generateFn = deps.generateFn ?? defaultAdvisorGenerate;
   const advisorDailyCap = deps.advisorDailyCap ?? ADVISOR_DAILY_CAP;
   const globalTracker = deps.globalCeilingTracker ?? defaultGlobalCeiling;
@@ -525,7 +532,17 @@ export function createAdvisorRouter(deps: AdvisorRouterDeps = {}): Router {
         return;
       }
 
-      // 3. Enforce global GEMINI_GLOBAL_DAILY_CEILING (14/day, resets midnight US Pacific)
+      // 3. Enforce persistent global AI kill-switch / circuit breaker + daily Advisor ceiling
+      try {
+        await circuitBreaker.assertAvailable('gemini', 1, now);
+      } catch (err) {
+        if (err instanceof GlobalCircuitBreakerError) {
+          await respondWithFallback(err.code, err.message, quotaDoc.advisorMessagesUsed);
+          return;
+        }
+        throw err;
+      }
+
       if (!globalTracker.tryConsume(now)) {
         await respondWithFallback(
           'GLOBAL_CEILING_REACHED',
@@ -574,16 +591,19 @@ export function createAdvisorRouter(deps: AdvisorRouterDeps = {}): Router {
 
       // 6. Valid grounded reply: increment per-user quota, cache 24h, persist turn (max 4 kept)
       const nextUsed = quotaDoc.advisorMessagesUsed + 1;
-      await store.saveFeatureQuota(
-        authUser.uid,
-        dateKey,
-        {
-          pageChecksUsed: quotaDoc.pageChecksUsed,
-          psiChecksUsed: quotaDoc.psiChecksUsed,
-          advisorMessagesUsed: nextUsed,
-        },
-        quotaDoc.exists
-      );
+      await Promise.all([
+        store.saveFeatureQuota(
+          authUser.uid,
+          dateKey,
+          {
+            pageChecksUsed: quotaDoc.pageChecksUsed,
+            psiChecksUsed: quotaDoc.psiChecksUsed,
+            advisorMessagesUsed: nextUsed,
+          },
+          quotaDoc.exists
+        ),
+        circuitBreaker.consume('gemini', 1, now),
+      ]);
 
       advisorCache.set(
         cacheKey,

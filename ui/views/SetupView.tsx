@@ -26,6 +26,7 @@ import {
 interface SetupViewProps {
   project: SightlineProject;
   isSignedIn?: boolean;
+  getIdToken?: () => Promise<string | null>;
   onSaveSetup: (brand: SightlineProject['brand'], prompts: PromptItem[]) => void | Promise<void>;
   onGoToAnswers: () => void;
   onExportJson: () => void;
@@ -59,6 +60,7 @@ function padKeyFacts(facts: string[]): string[] {
 export function SetupView({
   project,
   isSignedIn = false,
+  getIdToken,
   onSaveSetup,
   onGoToAnswers,
   onExportJson,
@@ -280,6 +282,7 @@ export function SetupView({
                   rawValue={domain}
                   triggerCount={brandPreviewTrigger}
                   label={brandName || 'Brand'}
+                  getIdToken={getIdToken}
                 />
               </div>
 
@@ -448,6 +451,7 @@ export function SetupView({
                       rawValue={comp.domain}
                       triggerCount={compPreviewTriggers[idx] ?? 0}
                       label={comp.name || `Competitor ${idx + 1}`}
+                      getIdToken={getIdToken}
                     />
                   </div>
                 ))}

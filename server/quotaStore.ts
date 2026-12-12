@@ -1,12 +1,14 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { AuthError } from './firebaseAuth.ts';
+import { readIntegrityJson, writeIntegrityJson } from './integrityStore.ts';
 
 const DEFAULT_QUOTAS_DIR = path.resolve(process.cwd(), '.data', 'quotas');
 const SAFE_UID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const SAFE_DATE_REGEX = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
 const MAX_COUNTER_VALUE = 1000;
 const RETENTION_DAYS = 14;
+const MAX_QUOTA_FILE_BYTES = 256 * 1024;
 
 export interface ServerLiveQuotaEntry {
   used: number;
@@ -108,40 +110,31 @@ export function createServerQuotaStore(baseDir = DEFAULT_QUOTAS_DIR): ServerQuot
 
   async function readUserState(uid: string): Promise<UserQuotaDiskState> {
     const filePath = resolveUserQuotaPath(uid);
-    try {
-      const raw = await fs.readFile(filePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<UserQuotaDiskState>;
-      return {
-        version: 1,
-        liveByDateUtc:
-          parsed.liveByDateUtc && typeof parsed.liveByDateUtc === 'object'
-            ? parsed.liveByDateUtc
-            : {},
-        featureByDateKey:
-          parsed.featureByDateKey && typeof parsed.featureByDateKey === 'object'
-            ? parsed.featureByDateKey
-            : {},
-      };
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT') {
-        return emptyState();
-      }
-      throw err;
-    }
+    const { data: parsed } = await readIntegrityJson<Partial<UserQuotaDiskState>>(
+      filePath,
+      emptyState
+    );
+    return {
+      version: 1,
+      liveByDateUtc:
+        parsed.liveByDateUtc && typeof parsed.liveByDateUtc === 'object'
+          ? parsed.liveByDateUtc
+          : {},
+      featureByDateKey:
+        parsed.featureByDateKey && typeof parsed.featureByDateKey === 'object'
+          ? parsed.featureByDateKey
+          : {},
+    };
   }
 
   async function writeUserStateAtomic(uid: string, state: UserQuotaDiskState): Promise<void> {
     const filePath = resolveUserQuotaPath(uid);
-    await fs.mkdir(resolvedBaseDir, { recursive: true });
-    const tempPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
     const payload: UserQuotaDiskState = {
       version: 1,
       liveByDateUtc: pruneOldDates(state.liveByDateUtc),
       featureByDateKey: pruneOldDates(state.featureByDateKey),
     };
-    await fs.writeFile(tempPath, JSON.stringify(payload, null, 2), 'utf8');
-    await fs.rename(tempPath, filePath);
+    await writeIntegrityJson(filePath, payload, MAX_QUOTA_FILE_BYTES);
   }
 
   async function serializeUserMutation<T>(

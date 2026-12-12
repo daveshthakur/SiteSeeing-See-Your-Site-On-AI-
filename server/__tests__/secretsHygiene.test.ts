@@ -149,7 +149,9 @@ describe('Group F — Secrets hygiene & client bundle isolation', () => {
     const envExample = fs.readFileSync(path.join(ROOT_DIR, '.env.example'), 'utf8');
     assert.match(envExample, /^GEMINI_API_KEY="MY_GEMINI_API_KEY"$/m);
     assert.match(envExample, /^PAGESPEED_API_KEY=""$/m);
-    assert.match(envExample, /^CSP_ENFORCE="false"$/m);
+    assert.match(envExample, /^CSP_ENFORCE="true"$/m);
+    assert.match(envExample, /^AI_KILL_SWITCH="false"$/m);
+    assert.match(envExample, /^GLOBAL_DAILY_GEMINI_CAP="250"$/m);
     assert.match(envExample, /^APP_CHECK_ENFORCE="false"$/m);
     assert.doesNotMatch(envExample, /AIza[0-9A-Za-z_-]{20,}/);
   });

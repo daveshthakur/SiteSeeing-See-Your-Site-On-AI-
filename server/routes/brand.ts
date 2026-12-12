@@ -5,7 +5,13 @@ import type { BrandProfile, PromptItem, WorkspaceStore } from '../../analysis/ty
 import { getBudgetState } from '../../engines/budget.ts';
 import { getVerifiedAuthUser } from '../firebaseAuth.ts';
 import { readStore, updateStore } from '../store.ts';
-import { ValidationError, validateBrandInput, validatePromptsInput } from '../validation.ts';
+import {
+  ValidationError,
+  validateBrandInput,
+  validateImportedFixes,
+  validateImportedRuns,
+  validatePromptsInput,
+} from '../validation.ts';
 
 export const brandRouter = Router();
 
@@ -73,21 +79,30 @@ brandRouter.post('/workspace/import', async (req, res, next) => {
   try {
     const authUser = getVerifiedAuthUser(res);
     const raw = req.body as Partial<WorkspaceStore>;
-    if (!raw || typeof raw !== 'object') {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new ValidationError('Imported workspace must be a valid JSON object.');
     }
+
+    const cleanBrand = raw.brand !== undefined ? validateBrandInput(raw.brand) : null;
+    const cleanPrompts =
+      raw.prompts !== undefined ? validatePromptsInput({ prompts: raw.prompts }) : null;
+    const cleanRuns = raw.runs !== undefined ? validateImportedRuns(raw.runs) : null;
+    const cleanFixes = raw.fixes !== undefined ? validateImportedFixes(raw.fixes) : null;
+
     const imported = await updateStore(authUser.uid, (store) => {
-      if (raw.brand) {
-        const cleanBrand = validateBrandInput(raw.brand);
+      const now = new Date().toISOString();
+      if (cleanBrand) {
+        const rawBrandId =
+          raw.brand && typeof raw.brand.id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(raw.brand.id)
+            ? raw.brand.id
+            : `brand_${crypto.randomUUID().slice(0, 8)}`;
         store.brand = {
-          id: typeof raw.brand.id === 'string' ? raw.brand.id : `brand_${crypto.randomUUID().slice(0, 8)}`,
+          id: rawBrandId,
           ...cleanBrand,
-          updatedAt: new Date().toISOString(),
+          updatedAt: now,
         };
       }
-      if (Array.isArray(raw.prompts)) {
-        const cleanPrompts = validatePromptsInput({ prompts: raw.prompts });
-        const now = new Date().toISOString();
+      if (cleanPrompts) {
         store.prompts = cleanPrompts.map((p) => ({
           id: p.id ?? `prm_${crypto.randomUUID().slice(0, 8)}`,
           text: p.text,
@@ -95,11 +110,11 @@ brandRouter.post('/workspace/import', async (req, res, next) => {
           createdAt: p.createdAt ?? now,
         }));
       }
-      if (Array.isArray(raw.runs)) {
-        store.runs = raw.runs;
+      if (cleanRuns) {
+        store.runs = cleanRuns;
       }
-      if (Array.isArray(raw.fixes)) {
-        store.fixes = raw.fixes;
+      if (cleanFixes) {
+        store.fixes = cleanFixes;
       }
       return {
         brand: store.brand,

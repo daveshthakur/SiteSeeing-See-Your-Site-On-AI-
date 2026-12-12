@@ -144,9 +144,14 @@ describe('Group I — Privacy-Safe Logging, Generic Errors, and Account Data Del
       const authFail = await fetch(`${baseUrl}/api/quota`);
       assert.equal(authFail.status, 401);
 
-      // Trigger blocked_url
+      // Trigger blocked_url (signed-in request to cloud metadata IP)
       const blockedUrl = await fetch(
-        `${baseUrl}/api/link-preview?url=${encodeURIComponent('http://169.254.169.254/latest/meta-data/')}`
+        `${baseUrl}/api/link-preview?url=${encodeURIComponent('http://169.254.169.254/latest/meta-data/')}`,
+        {
+          headers: {
+            Authorization: 'Bearer valid-user-a',
+          },
+        }
       );
       assert.equal(blockedUrl.status, 400);
 

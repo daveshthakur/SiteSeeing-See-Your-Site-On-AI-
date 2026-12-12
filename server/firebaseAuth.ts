@@ -59,7 +59,16 @@ async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string
     return cachedCerts;
   }
 
-  const response = await fetch(GOOGLE_CERTS_URL);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  let response: globalThis.Response;
+  try {
+    response = await fetch(GOOGLE_CERTS_URL, { signal: controller.signal });
+  } catch {
+    throw new AuthError('Timed out fetching Firebase public signing certificates.', 503);
+  } finally {
+    clearTimeout(timeout);
+  }
   if (!response.ok) {
     throw new AuthError('Unable to fetch Firebase public signing certificates.', 503);
   }

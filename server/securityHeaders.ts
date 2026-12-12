@@ -60,7 +60,9 @@ function readFirebaseAuthDomain(): string | null {
 
 export function isCspEnforced(override?: boolean): boolean {
   if (typeof override === 'boolean') return override;
-  return (process.env.CSP_ENFORCE ?? '').trim().toLowerCase() === 'true';
+  const raw = (process.env.CSP_ENFORCE ?? '').trim().toLowerCase();
+  if (raw === 'false' || raw === '0') return false;
+  return true;
 }
 
 /**

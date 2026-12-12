@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { AuthError } from './firebaseAuth.ts';
+import { readIntegrityJson, writeIntegrityJson } from './integrityStore.ts';
 import { ValidationError } from './validation.ts';
 
 const DEFAULT_SHARES_FILE = path.resolve(process.cwd(), '.data', 'shares', 'shares.json');
@@ -10,6 +10,7 @@ const SAFE_PROJECT_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 export const SHARE_TOKEN_REGEX = /^[A-Za-z0-9_-]{22,64}$/;
 export const SHARE_TOKEN_BYTES = 24; // 192 bits of CSPRNG entropy (>= 128-bit requirement)
 export const MAX_ACTIVE_SHARES_PER_USER = 20;
+const MAX_SHARES_FILE_BYTES = 2 * 1024 * 1024;
 
 export interface PublicEngineRow {
   engineLabel: string;
@@ -240,34 +241,24 @@ function isExpired(expiresAt: string | null, nowMs: number): boolean {
 
 export function createServerShareStore(filePath = DEFAULT_SHARES_FILE): ShareStore {
   const resolvedPath = path.resolve(filePath);
-  const dirPath = path.dirname(resolvedPath);
   let writeQueue: Promise<unknown> = Promise.resolve();
 
   async function readState(): Promise<SharesDiskState> {
-    try {
-      const raw = await fs.readFile(resolvedPath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<SharesDiskState>;
-      return {
-        version: 1,
-        records:
-          parsed.records && typeof parsed.records === 'object' && !Array.isArray(parsed.records)
-            ? parsed.records
-            : {},
-      };
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT') {
-        return { version: 1, records: {} };
-      }
-      throw err;
-    }
+    const { data: parsed } = await readIntegrityJson<Partial<SharesDiskState>>(resolvedPath, () => ({
+      version: 1,
+      records: {},
+    }));
+    return {
+      version: 1,
+      records:
+        parsed.records && typeof parsed.records === 'object' && !Array.isArray(parsed.records)
+          ? parsed.records
+          : {},
+    };
   }
 
   async function writeStateAtomic(state: SharesDiskState): Promise<void> {
-    await fs.mkdir(dirPath, { recursive: true });
-    const tempPath = `${resolvedPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
-    await fs.writeFile(tempPath, JSON.stringify(state, null, 2), 'utf8');
-    await fs.rename(tempPath, resolvedPath);
+    await writeIntegrityJson(resolvedPath, state, MAX_SHARES_FILE_BYTES);
   }
 
   function serialize<T>(mutator: (state: SharesDiskState) => T | Promise<T>): Promise<T> {

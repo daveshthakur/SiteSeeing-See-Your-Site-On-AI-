@@ -10,8 +10,12 @@ import {
 } from '../config/limits.ts';
 import type {
   AssistantSource,
+  AuditRun,
+  Citation,
+  FixAction,
   FixStatus,
   PromptIntent,
+  RawAnswer,
 } from '../analysis/types.ts';
 import { normalizeDomain, uniqueNonEmpty } from '../analysis/normalize.ts';
 import { toSafeHttpUrl } from '../analysis/urlSafety.ts';
@@ -296,3 +300,203 @@ export function validateFixPatch(body: unknown) {
   }
   return patch;
 }
+
+const VALID_RUN_MODES = new Set(['live_web', 'model_memory', 'pasted']);
+const SAFE_SHORT_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+/**
+ * Strictly validates and sanitizes imported workspace fixes (bounds count, string lengths,
+ * enum status, and enforces http(s)-only targetUrl).
+ */
+export function validateImportedFixes(rawFixes: unknown): FixAction[] {
+  if (!Array.isArray(rawFixes)) {
+    throw new ValidationError('Imported fixes must be an array.');
+  }
+  if (rawFixes.length > 50) {
+    throw new ValidationError('Workspace import supports at most 50 fixes.');
+  }
+  const now = new Date().toISOString();
+  return rawFixes.map((item, idx): FixAction => {
+    const obj = assertPlainObject(item, `Imported fix #${idx + 1} must be an object.`);
+    const validated = validateFixCreate(obj);
+    const idRaw = typeof obj.id === 'string' ? obj.id.trim() : '';
+    const id = SAFE_SHORT_ID_REGEX.test(idRaw) ? idRaw : `fix_imp_${idx + 1}`;
+    const status = VALID_FIX_STATUSES.includes(obj.status as FixStatus)
+      ? (obj.status as FixStatus)
+      : 'planned';
+    const createdAt =
+      typeof obj.createdAt === 'string' && Number.isFinite(Date.parse(obj.createdAt))
+        ? obj.createdAt
+        : now;
+    const shippedAt =
+      typeof obj.shippedAt === 'string' && Number.isFinite(Date.parse(obj.shippedAt))
+        ? obj.shippedAt
+        : undefined;
+    return {
+      id,
+      title: validated.title,
+      rationale: validated.rationale,
+      targetUrl: validated.targetUrl,
+      gapId: validated.gapId?.slice(0, 128),
+      baselineRunId: validated.baselineRunId?.slice(0, 128),
+      targetPromptIds: validated.targetPromptIds.slice(0, 20),
+      status,
+      createdAt,
+      shippedAt,
+      verifications: [],
+    };
+  });
+}
+
+/**
+ * Strictly validates and sanitizes imported workspace runs (bounds run count, prompt count,
+ * answer count, answer length, and enforces http(s)-only citation URLs).
+ */
+export function validateImportedRuns(rawRuns: unknown): AuditRun[] {
+  if (!Array.isArray(rawRuns)) {
+    throw new ValidationError('Imported runs must be an array.');
+  }
+  if (rawRuns.length > 30) {
+    throw new ValidationError('Workspace import supports at most 30 runs.');
+  }
+  const now = new Date().toISOString();
+  return rawRuns.map((item, idx): AuditRun => {
+    const obj = assertPlainObject(item, `Imported run #${idx + 1} must be an object.`);
+    const idRaw = typeof obj.id === 'string' ? obj.id.trim() : '';
+    const id = SAFE_SHORT_ID_REGEX.test(idRaw) ? idRaw : `run_imp_${idx + 1}`;
+    const label =
+      typeof obj.label === 'string' && obj.label.trim()
+        ? obj.label.trim().slice(0, 100)
+        : `Imported Run #${idx + 1}`;
+
+    const brandInput = validateBrandInput(obj.brandSnapshot);
+    const brandObj = obj.brandSnapshot as Record<string, unknown>;
+    const brandIdRaw = typeof brandObj.id === 'string' ? brandObj.id.trim() : '';
+    const brandSnapshot = {
+      id: SAFE_SHORT_ID_REGEX.test(brandIdRaw) ? brandIdRaw : `brand_imp_${idx + 1}`,
+      ...brandInput,
+      updatedAt:
+        typeof brandObj.updatedAt === 'string' && Number.isFinite(Date.parse(brandObj.updatedAt))
+          ? brandObj.updatedAt
+          : now,
+    };
+
+    const prompts = Array.isArray(obj.prompts)
+      ? validatePromptsInput({ prompts: obj.prompts }).map((p, pIdx) => ({
+          id: p.id && SAFE_SHORT_ID_REGEX.test(p.id) ? p.id : `prm_imp_${pIdx + 1}`,
+          text: p.text,
+          intent: p.intent,
+          createdAt: p.createdAt ?? now,
+        }))
+      : [];
+
+    const rawAnswers = Array.isArray(obj.answers) ? obj.answers : [];
+    if (rawAnswers.length > 100) {
+      throw new ValidationError(`Imported run #${idx + 1} exceeds the 100-answer limit.`);
+    }
+
+    const answers: RawAnswer[] = rawAnswers.map((ans, aIdx): RawAnswer => {
+      const a = assertPlainObject(ans, `Imported answer #${aIdx + 1} must be an object.`);
+      const text = typeof a.text === 'string' ? a.text.trim() : '';
+      if (!text || text.length > MAX_PASTED_ANSWER_CHARS) {
+        throw new ValidationError(
+          `Imported answer #${aIdx + 1} must be between 1 and ${MAX_PASTED_ANSWER_CHARS} characters.`
+        );
+      }
+      const mode =
+        typeof a.mode === 'string' && VALID_RUN_MODES.has(a.mode)
+          ? (a.mode as 'live_web' | 'model_memory' | 'pasted')
+          : 'pasted';
+
+      const citations: Citation[] = [];
+      if (Array.isArray(a.citations)) {
+        for (const rawCit of a.citations.slice(0, 50)) {
+          if (!rawCit || typeof rawCit !== 'object' || Array.isArray(rawCit)) continue;
+          const c = rawCit as Record<string, unknown>;
+          const safeUrl = typeof c.url === 'string' ? toSafeHttpUrl(c.url) : null;
+          if (!safeUrl) continue;
+          let domain = typeof c.domain === 'string' ? normalizeDomain(c.domain) : '';
+          if (!domain) {
+            try {
+              domain = normalizeDomain(new URL(safeUrl).hostname);
+            } catch {
+              continue;
+            }
+          }
+          citations.push({
+            url: safeUrl,
+            domain: domain.slice(0, 255),
+            title: typeof c.title === 'string' ? c.title.trim().slice(0, 200) : undefined,
+            sourceType: c.sourceType === 'grounding_chunk' ? 'grounding_chunk' : 'inline_url',
+            isBrandDomain: Boolean(c.isBrandDomain),
+          });
+        }
+      }
+
+      const ansIdRaw = typeof a.id === 'string' ? a.id.trim() : '';
+      const promptIdRaw = typeof a.promptId === 'string' ? a.promptId.trim() : '';
+      const sampleIndexRaw = Number(a.sampleIndex ?? 1);
+      const sampleIndex =
+        Number.isInteger(sampleIndexRaw) && sampleIndexRaw >= 1 && sampleIndexRaw <= 100
+          ? sampleIndexRaw
+          : 1;
+
+      return {
+        id: SAFE_SHORT_ID_REGEX.test(ansIdRaw) ? ansIdRaw : `ans_imp_${idx + 1}_${aIdx + 1}`,
+        runId: id,
+        promptId: SAFE_SHORT_ID_REGEX.test(promptIdRaw) ? promptIdRaw : prompts[0]?.id ?? 'prm_imp_1',
+        promptText:
+          typeof a.promptText === 'string' && a.promptText.trim()
+            ? a.promptText.trim().slice(0, MAX_PROMPT_CHARS)
+            : prompts[0]?.text ?? 'Imported prompt',
+        assistant:
+          typeof a.assistant === 'string' &&
+          (a.assistant === 'gemini_api' ||
+            VALID_PASTED_ASSISTANTS.includes(a.assistant as Exclude<AssistantSource, 'gemini_api'>))
+            ? (a.assistant as AssistantSource)
+            : 'other_pasted',
+        mode,
+        modelId:
+          typeof a.modelId === 'string' && a.modelId.trim()
+            ? a.modelId.trim().slice(0, 80)
+            : 'imported',
+        sampleIndex,
+        text,
+        citations,
+        capturedAt:
+          typeof a.capturedAt === 'string' && Number.isFinite(Date.parse(a.capturedAt))
+            ? a.capturedAt
+            : now,
+        fromCache: Boolean(a.fromCache),
+        caveat: typeof a.caveat === 'string' ? a.caveat.trim().slice(0, 240) : undefined,
+      };
+    });
+
+    const requestedSamplesRaw = Number(obj.requestedSamplesPerPrompt ?? 1);
+    const requestedSamplesPerPrompt =
+      Number.isInteger(requestedSamplesRaw) &&
+      requestedSamplesRaw >= 1 &&
+      requestedSamplesRaw <= MAX_SAMPLES_PER_PROMPT
+        ? requestedSamplesRaw
+        : 1;
+
+    return {
+      id,
+      label,
+      brandSnapshot,
+      prompts,
+      requestedSamplesPerPrompt,
+      useGrounding: Boolean(obj.useGrounding),
+      answers,
+      createdAt:
+        typeof obj.createdAt === 'string' && Number.isFinite(Date.parse(obj.createdAt))
+          ? obj.createdAt
+          : now,
+      completedAt:
+        typeof obj.completedAt === 'string' && Number.isFinite(Date.parse(obj.completedAt))
+          ? obj.completedAt
+          : undefined,
+    };
+  });
+}
+

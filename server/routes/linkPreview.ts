@@ -10,6 +10,7 @@ import {
 
 const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
 const RATE_LIMIT_MAX_REQUESTS = 15; // 15 requests/minute per IP
+const MAX_RATE_BUCKETS = 2000;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const MAX_CACHE_ENTRIES = 500;
 const MAX_URL_LENGTH = 2048;
@@ -41,6 +42,10 @@ export function createLinkPreviewRouter(options: LinkPreviewRouterOptions = {}) 
       return { allowed: false, retryAfterSec };
     }
     timestamps.push(now);
+    if (!rateBuckets.has(ip) && rateBuckets.size >= MAX_RATE_BUCKETS) {
+      const oldestIp = rateBuckets.keys().next().value;
+      if (oldestIp !== undefined) rateBuckets.delete(oldestIp);
+    }
     rateBuckets.set(ip, timestamps);
     return { allowed: true, retryAfterSec: 0 };
   };

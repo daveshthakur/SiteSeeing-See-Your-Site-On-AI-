@@ -18,10 +18,16 @@ import {
   type LiveRunStore,
   type ServerAnswerRecord,
 } from '../firestoreRest.ts';
+import {
+  GlobalCircuitBreakerError,
+  serverGlobalCircuitBreaker,
+  type GlobalCircuitBreaker,
+} from '../globalCircuitBreaker.ts';
 
 export interface LiveRunDeps {
   verifyAuth?: (authHeader: string | undefined) => Promise<VerifiedFirebaseUser>;
   createStore?: (idToken: string) => LiveRunStore;
+  globalCircuitBreaker?: GlobalCircuitBreaker;
   engine?: Engine;
   useGrounding?: boolean;
   dailyCap?: number;
@@ -135,6 +141,7 @@ export function createLiveRunRouter(deps: LiveRunDeps = {}): Router {
 
   const verifyAuth = deps.verifyAuth ?? verifyFirebaseIdToken;
   const createStore = deps.createStore ?? createFirestoreRestStore;
+  const circuitBreaker = deps.globalCircuitBreaker ?? serverGlobalCircuitBreaker;
   const engine = deps.engine ?? geminiFlashEngine;
   const useGrounding = deps.useGrounding ?? USE_GROUNDING;
   const dailyCap = deps.dailyCap ?? DAILY_LIVE_ANSWER_CAP;
@@ -159,10 +166,13 @@ export function createLiveRunRouter(deps: LiveRunDeps = {}): Router {
       const store = createStore(authUser.idToken);
       const now = getNow();
       const dateUtc = getUtcDateKey(now);
-      const quotaDoc = await store.getDailyQuota(authUser.uid, dateUtc);
+      const [quotaDoc, globalBudget] = await Promise.all([
+        store.getDailyQuota(authUser.uid, dateUtc),
+        circuitBreaker.getSnapshot(now),
+      ]);
 
-      res.json(
-        buildQuotaPayload({
+      res.json({
+        ...buildQuotaPayload({
           dateUtc,
           used: quotaDoc.used,
           cap: dailyCap,
@@ -172,8 +182,13 @@ export function createLiveRunRouter(deps: LiveRunDeps = {}): Router {
           maxPromptsPerRun,
           maxSamplesPerPrompt,
           concurrency,
-        })
-      );
+        }),
+        globalBudget: {
+          killSwitchActive: globalBudget.killSwitchActive,
+          geminiRemaining: globalBudget.geminiRemaining,
+          resetsAtUtc: globalBudget.resetsAtUtc,
+        },
+      });
     } catch (error) {
       next(error);
     }
@@ -412,6 +427,11 @@ export function createLiveRunRouter(deps: LiveRunDeps = {}): Router {
         return;
       }
 
+      // 5b. Enforce global daily AI circuit breaker & emergency kill-switch across all users
+      if (neededLiveCalls > 0) {
+        await circuitBreaker.assertAvailable('gemini', neededLiveCalls, now);
+      }
+
       // 6. Execute work items with strict concurrency = 2, saving each live answer with shared batchId
       const batchId = `batch_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
 
@@ -528,7 +548,10 @@ export function createLiveRunRouter(deps: LiveRunDeps = {}): Router {
       let nextUsed = quotaDoc.used;
       if (succeeded > 0) {
         nextUsed = quotaDoc.used + succeeded;
-        await store.saveDailyQuota(authUser.uid, dateUtc, nextUsed, quotaDoc.exists);
+        await Promise.all([
+          store.saveDailyQuota(authUser.uid, dateUtc, nextUsed, quotaDoc.exists),
+          circuitBreaker.consume('gemini', succeeded, now),
+        ]);
       }
 
       const updatedQuota = buildQuotaPayload({
@@ -577,6 +600,14 @@ export function createLiveRunRouter(deps: LiveRunDeps = {}): Router {
       }
       if (error instanceof AuthError) {
         res.status(error.statusCode).json({ error: error.message, code: 'AUTH_REQUIRED' });
+        return;
+      }
+      if (error instanceof GlobalCircuitBreakerError) {
+        res.status(error.statusCode).json({
+          error: error.message,
+          code: error.code,
+          resetsAtUtc: error.snapshot.resetsAtUtc,
+        });
         return;
       }
       next(error);
@@ -673,6 +704,8 @@ export function createLiveRunRouter(deps: LiveRunDeps = {}): Router {
         return;
       }
 
+      await circuitBreaker.assertAvailable('gemini', samples, now);
+
       const batchId = `asklive_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
       const sampleNumbers = Array.from({ length: samples }, (_, i) => i + 1);
 
@@ -714,7 +747,10 @@ export function createLiveRunRouter(deps: LiveRunDeps = {}): Router {
       let nextUsed = quotaDoc.used;
       if (succeeded > 0) {
         nextUsed = quotaDoc.used + succeeded;
-        await store.saveDailyQuota(authUser.uid, dateUtc, nextUsed, quotaDoc.exists);
+        await Promise.all([
+          store.saveDailyQuota(authUser.uid, dateUtc, nextUsed, quotaDoc.exists),
+          circuitBreaker.consume('gemini', succeeded, now),
+        ]);
       }
 
       const updatedQuota = buildQuotaPayload({
@@ -747,6 +783,14 @@ export function createLiveRunRouter(deps: LiveRunDeps = {}): Router {
     } catch (error) {
       if (error instanceof AuthError) {
         res.status(error.statusCode).json({ error: error.message, code: 'AUTH_REQUIRED' });
+        return;
+      }
+      if (error instanceof GlobalCircuitBreakerError) {
+        res.status(error.statusCode).json({
+          error: error.message,
+          code: error.code,
+          resetsAtUtc: error.snapshot.resetsAtUtc,
+        });
         return;
       }
       next(error);

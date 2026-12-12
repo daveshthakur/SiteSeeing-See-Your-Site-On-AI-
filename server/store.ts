@@ -3,9 +3,11 @@ import path from 'node:path';
 import type { WorkspaceStore } from '../analysis/types.ts';
 import { pruneExpiredCache } from '../engines/cache.ts';
 import { AuthError } from './firebaseAuth.ts';
+import { readIntegrityJson, writeIntegrityJson } from './integrityStore.ts';
 
 const WORKSPACES_DIR = path.resolve(process.cwd(), '.data', 'workspaces');
 const SAFE_UID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const MAX_WORKSPACE_FILE_BYTES = 2 * 1024 * 1024; // 2 MB ceiling per user workspace
 
 function createEmptyStore(): WorkspaceStore {
   return {
@@ -32,48 +34,34 @@ function resolveUserStorePath(ownerUid: string): string {
 
 const writeQueues = new Map<string, Promise<unknown>>();
 
-async function ensureDir(): Promise<void> {
-  await fs.mkdir(WORKSPACES_DIR, { recursive: true });
-}
-
 export async function readStore(ownerUid: string): Promise<WorkspaceStore> {
   const storePath = resolveUserStorePath(ownerUid);
-  try {
-    const raw = await fs.readFile(storePath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<WorkspaceStore>;
-    return {
-      version: 1,
-      brand: parsed.brand ?? null,
-      prompts: Array.isArray(parsed.prompts) ? parsed.prompts : [],
-      runs: Array.isArray(parsed.runs) ? parsed.runs : [],
-      fixes: Array.isArray(parsed.fixes) ? parsed.fixes : [],
-      cache: parsed.cache && typeof parsed.cache === 'object' ? pruneExpiredCache(parsed.cache) : {},
-      dailyUsage:
-        parsed.dailyUsage && typeof parsed.dailyUsage === 'object' ? parsed.dailyUsage : {},
-    };
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === 'ENOENT') {
-      return createEmptyStore();
-    }
-    throw error;
-  }
+  const { data: parsed } = await readIntegrityJson<Partial<WorkspaceStore>>(
+    storePath,
+    createEmptyStore
+  );
+  return {
+    version: 1,
+    brand: parsed.brand ?? null,
+    prompts: Array.isArray(parsed.prompts) ? parsed.prompts : [],
+    runs: Array.isArray(parsed.runs) ? parsed.runs : [],
+    fixes: Array.isArray(parsed.fixes) ? parsed.fixes : [],
+    cache: parsed.cache && typeof parsed.cache === 'object' ? pruneExpiredCache(parsed.cache) : {},
+    dailyUsage:
+      parsed.dailyUsage && typeof parsed.dailyUsage === 'object' ? parsed.dailyUsage : {},
+  };
 }
 
 async function writeStoreAtomic(ownerUid: string, store: WorkspaceStore): Promise<void> {
   const storePath = resolveUserStorePath(ownerUid);
-  await ensureDir();
-  const tempPath = `${storePath}.${process.pid}.${Date.now()}.tmp`;
-  const payload = JSON.stringify(
+  await writeIntegrityJson(
+    storePath,
     {
       ...store,
       cache: pruneExpiredCache(store.cache),
     },
-    null,
-    2
+    MAX_WORKSPACE_FILE_BYTES
   );
-  await fs.writeFile(tempPath, payload, 'utf8');
-  await fs.rename(tempPath, storePath);
 }
 
 /**

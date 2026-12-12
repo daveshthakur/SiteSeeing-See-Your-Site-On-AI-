@@ -749,6 +749,7 @@ function SightlineWorkspace({
               key={activeFsProjectDoc?.id ?? (isMockMode ? 'mock' : 'guest')}
               project={activeProject}
               isSignedIn={isSignedIn && !isMockMode}
+              getIdToken={async () => (user ? user.getIdToken() : null)}
               onSaveSetup={handleSaveSetup}
               onGoToAnswers={() => setActiveTab('answers')}
               onExportJson={handleExportJson}

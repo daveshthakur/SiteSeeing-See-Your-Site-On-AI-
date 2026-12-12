@@ -71,7 +71,7 @@ function signMockAppCheckJwt(params: {
 }
 
 describe('Group C — Abuse & Cost Protection (Rate Limits, Cooldowns, Body Caps, Schema Guard & App Check)', () => {
-  it('enforces per-IP rate limit on public /api/link-preview and resists X-Forwarded-For spoofing', async () => {
+  it('requires sign-in and enforces per-IP rate limit on /api/link-preview while resisting X-Forwarded-For spoofing', async () => {
     let clockMs = 1_764_500_000_000;
     const guard = new AbuseGuard({
       now: () => clockMs,
@@ -95,16 +95,27 @@ describe('Group C — Abuse & Cost Protection (Rate Limits, Cooldowns, Body Caps
     });
 
     await withServer(app, async (baseUrl) => {
-      // Two legitimate requests succeed
-      const r1 = await fetch(`${baseUrl}/api/link-preview?url=https://example.com`);
+      // Unauthenticated request is rejected with 401
+      const unauth = await fetch(`${baseUrl}/api/link-preview?url=https://example.com`);
+      assert.equal(unauth.status, 401);
+
+      // Two legitimate signed-in requests succeed
+      const r1 = await fetch(`${baseUrl}/api/link-preview?url=https://example.com`, {
+        headers: { Authorization: 'Bearer valid-alice' },
+      });
       assert.equal(r1.status, 200);
-      const r2 = await fetch(`${baseUrl}/api/link-preview?url=https://example.com`);
+      const r2 = await fetch(`${baseUrl}/api/link-preview?url=https://example.com`, {
+        headers: { Authorization: 'Bearer valid-alice' },
+      });
       assert.equal(r2.status, 200);
 
       // Third request from the same connection with a forged multi-hop X-Forwarded-For prefix
       // MUST still be rate-limited because trust proxy = 1 ignores untrusted leftmost client hops
       const r3 = await fetch(`${baseUrl}/api/link-preview?url=https://example.com`, {
-        headers: { 'x-forwarded-for': '203.0.113.99, 127.0.0.1' },
+        headers: {
+          Authorization: 'Bearer valid-alice',
+          'x-forwarded-for': '203.0.113.99, 127.0.0.1',
+        },
       });
       assert.equal(r3.status, 429);
       const body3 = (await r3.json()) as { code: string };
@@ -113,7 +124,9 @@ describe('Group C — Abuse & Cost Protection (Rate Limits, Cooldowns, Body Caps
 
       // Advance clock past window -> allowed again
       clockMs += 61_000;
-      const r4 = await fetch(`${baseUrl}/api/link-preview?url=https://example.com`);
+      const r4 = await fetch(`${baseUrl}/api/link-preview?url=https://example.com`, {
+        headers: { Authorization: 'Bearer valid-alice' },
+      });
       assert.equal(r4.status, 200);
     });
   });
@@ -258,7 +271,8 @@ describe('Group C — Abuse & Cost Protection (Rate Limits, Cooldowns, Body Caps
 
       // Oversized link-preview url (>2048 chars) -> 400
       const resLongUrl = await fetch(
-        `${baseUrl}/api/link-preview?url=${encodeURIComponent(`https://example.com/${'a'.repeat(2100)}`)}`
+        `${baseUrl}/api/link-preview?url=${encodeURIComponent(`https://example.com/${'a'.repeat(2100)}`)}`,
+        { headers: { Authorization: 'Bearer valid-alice' } }
       );
       assert.equal(resLongUrl.status, 400);
     });

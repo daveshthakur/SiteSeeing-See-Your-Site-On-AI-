@@ -22,6 +22,8 @@ interface LinkPreviewCardProps {
   /** Increment whenever paste or blur occurs to trigger a debounced 600ms preview fetch */
   triggerCount: number;
   label?: string;
+  /** Optional signed-in Firebase ID token provider; when unavailable, renders fallback tile cleanly */
+  getIdToken?: () => Promise<string | null>;
 }
 
 const FALLBACK_PALETTE = [
@@ -66,7 +68,12 @@ function deterministicTileStyle(domain: string): { letter: string; bg: string; f
  * with referrerPolicy="no-referrer", falls back to a deterministic domain-letter tile,
  * and exposes a Refresh preview control.
  */
-export function LinkPreviewCard({ rawValue, triggerCount, label }: LinkPreviewCardProps) {
+export function LinkPreviewCard({
+  rawValue,
+  triggerCount,
+  label,
+  getIdToken,
+}: LinkPreviewCardProps) {
   const { durationFast, easeSettle, isOff } = useMotionPreference();
   const target = useMemo(() => normalizePreviewTarget(rawValue), [rawValue]);
 
@@ -79,42 +86,58 @@ export function LinkPreviewCard({ rawValue, triggerCount, label }: LinkPreviewCa
   const lastFetchedUrlRef = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
-  const fetchPreview = useCallback(async (urlToFetch: string, forceRefresh = false) => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+  const fetchPreview = useCallback(
+    async (urlToFetch: string, forceRefresh = false) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
 
-    setLoading(true);
-    setErrorNote(null);
-    setImgFailed(false);
-    setFaviconFailed(false);
-
-    try {
-      const qs = new URLSearchParams({ url: urlToFetch });
-      if (forceRefresh) qs.set('refresh', '1');
-      const res = await fetch(`/api/link-preview?${qs.toString()}`, {
-        signal: controller.signal,
-      });
-      const json = (await res.json().catch(() => ({}))) as Partial<LinkPreviewResponse> & {
-        error?: string;
-      };
-      if (!res.ok) {
+      // Signed-out visitors see deterministic domain-letter fallback tiles without firing unauthenticated API fetches
+      const token = getIdToken ? await getIdToken().catch(() => null) : null;
+      if (!token) {
+        setLoading(false);
         setData(null);
-        setErrorNote(json.error || 'Preview unavailable');
+        setErrorNote(null);
+        lastFetchedUrlRef.current = urlToFetch;
         return;
       }
-      setData(json as LinkPreviewResponse);
-      lastFetchedUrlRef.current = urlToFetch;
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') return;
-      setData(null);
-      setErrorNote('Preview unavailable');
-    } finally {
-      if (!controller.signal.aborted) {
-        setLoading(false);
+
+      setLoading(true);
+      setErrorNote(null);
+      setImgFailed(false);
+      setFaviconFailed(false);
+
+      try {
+        const qs = new URLSearchParams({ url: urlToFetch });
+        if (forceRefresh) qs.set('refresh', '1');
+        const res = await fetch(`/api/link-preview?${qs.toString()}`, {
+          signal: controller.signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+        const json = (await res.json().catch(() => ({}))) as Partial<LinkPreviewResponse> & {
+          error?: string;
+        };
+        if (!res.ok) {
+          setData(null);
+          setErrorNote(json.error || 'Preview unavailable');
+          return;
+        }
+        setData(json as LinkPreviewResponse);
+        lastFetchedUrlRef.current = urlToFetch;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        setData(null);
+        setErrorNote('Preview unavailable');
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
       }
-    }
-  }, []);
+    },
+    [getIdToken]
+  );
 
   // Debounce 600ms after paste/blur trigger (or initial populated domain)
   useEffect(() => {

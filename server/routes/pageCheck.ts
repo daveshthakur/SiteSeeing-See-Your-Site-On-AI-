@@ -20,6 +20,11 @@ import {
   TtlCache,
 } from '../globalLimits.ts';
 import {
+  GlobalCircuitBreakerError,
+  serverGlobalCircuitBreaker,
+  type GlobalCircuitBreaker,
+} from '../globalCircuitBreaker.ts';
+import {
   safeFetchPageCheckHtml,
   safeProbeOriginFile,
 } from '../pageCheckFetch.ts';
@@ -31,6 +36,7 @@ const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 export interface PageCheckRouterDeps {
   verifyAuth?: (authHeader: string | undefined) => Promise<VerifiedFirebaseUser>;
   createStore?: (idToken: string) => FeatureDStore;
+  globalCircuitBreaker?: GlobalCircuitBreaker;
   fetchDeps?: SafeFetchDeps;
   psiFetchImpl?: (input: string, init?: RequestInit) => Promise<globalThis.Response>;
   getPsiApiKey?: () => string | undefined;
@@ -128,6 +134,7 @@ export function createPageCheckRouter(deps: PageCheckRouterDeps = {}): Router {
 
   const verifyAuth = deps.verifyAuth ?? verifyFirebaseIdToken;
   const createStore = deps.createStore ?? createFeatureDFirestoreStore;
+  const circuitBreaker = deps.globalCircuitBreaker ?? serverGlobalCircuitBreaker;
   const fetchDeps = deps.fetchDeps ?? {};
   const psiFetchImpl = deps.psiFetchImpl ?? fetch;
   const getPsiApiKey = deps.getPsiApiKey ?? (() => process.env.PAGESPEED_API_KEY?.trim());
@@ -270,6 +277,8 @@ export function createPageCheckRouter(deps: PageCheckRouterDeps = {}): Router {
         return;
       }
 
+      await circuitBreaker.assertAvailable('pageCheck', 1, now);
+
       // 1. SSRF-hardened + project-allowlisted HTML fetch (5s timeout, 1 MB cap, max 3 redirects, HTML only)
       const { finalUrl, html } = await safeFetchPageCheckHtml(rawUrl, allowedDomains, fetchDeps);
 
@@ -292,15 +301,13 @@ export function createPageCheckRouter(deps: PageCheckRouterDeps = {}): Router {
       });
 
       // 4. Optional Google PageSpeed Insights lab lookup (secret-gated, 24h cache, PSI_DAILY_CAP)
-      let lighthouse: PageSpeedLabData;
+      let lighthouse: PageSpeedLabData = makeUnavailablePsi(
+        'Google Lighthouse lab data is not available right now.'
+      );
       let psiUsedDelta = 0;
       const psiKey = getPsiApiKey();
 
-      if (!psiKey) {
-        lighthouse = makeUnavailablePsi(
-          'Google Lighthouse lab data is not available right now.'
-        );
-      } else {
+      if (psiKey) {
         const cacheKey = finalUrl.toLowerCase();
         const cachedPsi = psiCache.get(cacheKey, now.getTime());
         if (cachedPsi) {
@@ -311,6 +318,17 @@ export function createPageCheckRouter(deps: PageCheckRouterDeps = {}): Router {
             'cap_reached'
           );
         } else {
+          let globalPsiAllowed = true;
+          try {
+            await circuitBreaker.assertAvailable('psi', 1, now);
+          } catch {
+            globalPsiAllowed = false;
+            lighthouse = makeUnavailablePsi(
+              'Google Lighthouse lab data is not available right now (shared daily PageSpeed allowance reached).',
+              'cap_reached'
+            );
+          }
+          if (globalPsiAllowed) {
           try {
             const psiEndpoint = new URL(
               'https://www.googleapis.com/pagespeedonline/v5/runPagespeed'
@@ -347,6 +365,7 @@ export function createPageCheckRouter(deps: PageCheckRouterDeps = {}): Router {
               'Google Lighthouse lab data is not available right now.'
             );
           }
+          }
         }
       }
 
@@ -374,16 +393,20 @@ export function createPageCheckRouter(deps: PageCheckRouterDeps = {}): Router {
         lighthouse,
       });
 
-      await store.saveFeatureQuota(
-        authUser.uid,
-        dateKey,
-        {
-          pageChecksUsed: nextPageChecksUsed,
-          psiChecksUsed: nextPsiChecksUsed,
-          advisorMessagesUsed: quotaDoc.advisorMessagesUsed,
-        },
-        quotaDoc.exists
-      );
+      await Promise.all([
+        store.saveFeatureQuota(
+          authUser.uid,
+          dateKey,
+          {
+            pageChecksUsed: nextPageChecksUsed,
+            psiChecksUsed: nextPsiChecksUsed,
+            advisorMessagesUsed: quotaDoc.advisorMessagesUsed,
+          },
+          quotaDoc.exists
+        ),
+        circuitBreaker.consume('pageCheck', 1, now),
+        psiUsedDelta > 0 ? circuitBreaker.consume('psi', psiUsedDelta, now) : Promise.resolve(),
+      ]);
 
       // Safe count-only logging (never log URLs, credentials, page HTML, or API keys)
       console.info(
@@ -420,6 +443,14 @@ export function createPageCheckRouter(deps: PageCheckRouterDeps = {}): Router {
           route: req.path,
         });
         res.status(error.statusCode).json({ error: error.message, code: error.code });
+        return;
+      }
+      if (error instanceof GlobalCircuitBreakerError) {
+        res.status(error.statusCode).json({
+          error: error.message,
+          code: error.code,
+          resetsAtUtc: error.snapshot.resetsAtUtc,
+        });
         return;
       }
       next(error);

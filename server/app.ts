@@ -2,6 +2,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { DailyLiveCapError } from '../engines/budget.ts';
 import { EngineConfigError } from '../engines/gemini.ts';
 import { AppCheckError, createAppCheckMiddleware, type AppCheckDeps } from './appCheck.ts';
+import { ApplicationFirewall } from './firewall.ts';
 import {
   AuthError,
   requireFirebaseAuth,
@@ -9,6 +10,12 @@ import {
   type VerifyAuthFn,
 } from './firebaseAuth.ts';
 import { FirestoreRestError } from './firestoreRest.ts';
+import {
+  GlobalCircuitBreakerError,
+  serverGlobalCircuitBreaker,
+  type GlobalCircuitBreaker,
+} from './globalCircuitBreaker.ts';
+import { IntegrityStoreSizeError } from './integrityStore.ts';
 import { AbuseGuard } from './rateLimiter.ts';
 import { createAccountRouter, type AccountRouterDeps } from './routes/account.ts';
 import { createAdvisorRouter, type AdvisorRouterDeps } from './routes/advisor.ts';
@@ -40,7 +47,9 @@ import { createJsonBodyGuard, ValidationError } from './validation.ts';
 
 export interface ApiAppDeps {
   verifyAuth?: VerifyAuthFn;
+  firewall?: ApplicationFirewall;
   abuseGuard?: AbuseGuard;
+  globalCircuitBreaker?: GlobalCircuitBreaker;
   appCheckDeps?: AppCheckDeps;
   securityHeadersOptions?: SecurityHeadersOptions;
   strictCorsOptions?: StrictCorsOptions;
@@ -60,12 +69,18 @@ export function createApiApp(deps: ApiAppDeps = {}) {
   app.set('trust proxy', 1);
 
   const verifyAuth = deps.verifyAuth ?? verifyFirebaseIdToken;
+  const firewall = deps.firewall ?? new ApplicationFirewall();
   const abuseGuard = deps.abuseGuard ?? new AbuseGuard();
+  const globalCircuitBreaker = deps.globalCircuitBreaker ?? serverGlobalCircuitBreaker;
   const appCheckMiddleware = createAppCheckMiddleware(deps.appCheckDeps);
   const cspReportCollector = deps.cspReportCollector ?? new CspReportCollector();
 
-  // Apply browser & transport security headers (CSP Report-Only by default, HSTS, nosniff, Referrer-Policy, Permissions-Policy, X-Robots-Tag on public report paths)
+  // Layer 2: Browser & transport security headers (enforced CSP by default, HSTS, nosniff, Referrer-Policy, Permissions-Policy)
   app.use(createSecurityHeadersMiddleware(deps.securityHeadersOptions));
+
+  // Layer 2: Application-Layer Firewall (WAF) — blocks exploit signatures, scanner probes,
+  // disallowed HTTP methods, non-JSON API write payloads, and auto-bans repeat offenders before parsing bodies.
+  app.use(firewall.middleware());
 
   // Enforce strict own-origin CORS across all /api/* routes (rejects cross-origin requests)
   app.use('/api', createStrictCorsMiddleware(deps.strictCorsOptions));
@@ -88,15 +103,12 @@ export function createApiApp(deps: ApiAppDeps = {}) {
   app.use('/api', createJsonBodyGuard());
 
   // -------------------------------------------------------------------------
-  // Explicit public (signed-out) API allowlist (rate-limited per IP)
+  // Minimal public (signed-out) API allowlist (rate-limited per IP)
   // -------------------------------------------------------------------------
   app.get('/api/health', abuseGuard.middleware('health'), (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, product: 'SiteSeeing' });
   });
-
-  // SSRF-hardened link preview metadata endpoint (strict IP rate-limited public preview)
-  app.use('/api/link-preview', abuseGuard.middleware('linkPreview'), appCheckMiddleware);
-  app.use('/api', createLinkPreviewRouter(deps.linkPreviewOptions));
 
   // Server-only read-only public shared report endpoint (strict per-IP rate limit + noindex)
   const activeShareStore = deps.sharesDeps?.shareStore ?? serverShareStore;
@@ -106,19 +118,26 @@ export function createApiApp(deps: ApiAppDeps = {}) {
   // -------------------------------------------------------------------------
   // Deny-by-default authentication barrier for ALL remaining /api/* routes
   // Every route below requires a cryptographically verified Firebase ID token,
-  // optional App Check verification (when APP_CHECK_ENFORCE=true), and per-IP +
-  // per-user rate limiting with temporary cooldowns on repeated cap hits.
+  // optional App Check verification (when APP_CHECK_ENFORCE=true), private
+  // no-store cache headers, and per-IP + per-user rate limiting with cooldowns.
   // -------------------------------------------------------------------------
   app.use(
     '/api',
     requireFirebaseAuth(verifyAuth),
     appCheckMiddleware,
+    (_req, res, next) => {
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('Pragma', 'no-cache');
+      next();
+    },
     abuseGuard.middleware('standard')
   );
 
-  // Strictest per-IP + per-user limits on Gemini-calling and outbound page-fetch endpoints
+  // Strictest per-IP + per-user limits on Gemini-calling and outbound URL-fetching endpoints
   const geminiRateLimit = abuseGuard.middleware('gemini');
   const pageCheckRateLimit = abuseGuard.middleware('pageCheck');
+  const linkPreviewRateLimit = abuseGuard.middleware('linkPreview');
+  app.get('/api/link-preview', linkPreviewRateLimit);
   app.post('/api/run', geminiRateLimit);
   app.post('/api/ask-live', geminiRateLimit);
   app.post('/api/advisor', geminiRateLimit);
@@ -126,11 +145,35 @@ export function createApiApp(deps: ApiAppDeps = {}) {
   app.post('/api/runs/:id/retry', geminiRateLimit);
   app.post('/api/page-check', pageCheckRateLimit);
 
-  // Authenticated Gemini Flash live-run & per-user quota endpoints
-  app.use('/api', createLiveRunRouter({ verifyAuth, ...deps.liveRunDeps }));
+  // Authenticated SSRF-hardened link preview metadata endpoint
+  app.use('/api', createLinkPreviewRouter(deps.linkPreviewOptions));
+
+  // Authenticated Gemini Flash live-run & per-user/global quota endpoints
+  app.use(
+    '/api',
+    createLiveRunRouter({
+      verifyAuth,
+      globalCircuitBreaker,
+      ...deps.liveRunDeps,
+    })
+  );
   // Authenticated Page Check & Hybrid Advisor endpoints
-  app.use('/api', createPageCheckRouter({ verifyAuth, ...deps.pageCheckDeps }));
-  app.use('/api', createAdvisorRouter({ verifyAuth, ...deps.advisorDeps }));
+  app.use(
+    '/api',
+    createPageCheckRouter({
+      verifyAuth,
+      globalCircuitBreaker,
+      ...deps.pageCheckDeps,
+    })
+  );
+  app.use(
+    '/api',
+    createAdvisorRouter({
+      verifyAuth,
+      globalCircuitBreaker,
+      ...deps.advisorDeps,
+    })
+  );
 
   // Authenticated owner-only share link management (/api/shares)
   app.use(
@@ -175,6 +218,21 @@ export function createApiApp(deps: ApiAppDeps = {}) {
         route: req.path,
       });
       res.status(err.statusCode).json({ error: err.message, code: 'APP_CHECK_REQUIRED' });
+      return;
+    }
+    if (err instanceof GlobalCircuitBreakerError) {
+      res.status(err.statusCode).json({
+        error: err.message,
+        code: err.code,
+        resetsAtUtc: err.snapshot.resetsAtUtc,
+      });
+      return;
+    }
+    if (err instanceof IntegrityStoreSizeError) {
+      res.status(err.statusCode).json({
+        error: err.message,
+        code: err.code,
+      });
       return;
     }
     if (
@@ -247,4 +305,5 @@ export function createApiApp(deps: ApiAppDeps = {}) {
 
   return app;
 }
+
 

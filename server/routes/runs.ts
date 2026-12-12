@@ -8,6 +8,7 @@ import { buildCacheKey, createCacheEntry, isCacheValid } from '../../engines/cac
 import { runGeminiAnswer } from '../../engines/gemini.ts';
 import { buildPastedAnswer } from '../../engines/pasted.ts';
 import { getVerifiedAuthUser } from '../firebaseAuth.ts';
+import { serverGlobalCircuitBreaker } from '../globalCircuitBreaker.ts';
 import { readStore, updateStore } from '../store.ts';
 import { ValidationError, validatePasteRequest, validateRunRequest } from '../validation.ts';
 
@@ -150,6 +151,9 @@ runsRouter.post('/runs', async (req, res, next) => {
     }
 
     assertWithinDailyCap(snapshotStore.dailyUsage, liveCallsNeeded);
+    if (liveCallsNeeded > 0) {
+      await serverGlobalCircuitBreaker.assertAvailable('gemini', liveCallsNeeded);
+    }
 
     const answers: RawAnswer[] = [];
     const newCacheEntries: Array<{ key: string; payload: Omit<RawAnswer, 'id' | 'runId' | 'promptId' | 'fromCache'> }> = [];
@@ -205,6 +209,10 @@ runsRouter.post('/runs', async (req, res, next) => {
       store.runs.unshift(completedRun);
       return getBudgetState(store.dailyUsage);
     });
+
+    if (liveCallsExecuted > 0) {
+      await serverGlobalCircuitBreaker.consume('gemini', liveCallsExecuted);
+    }
 
     res.status(201).json({
       run: completedRun,

@@ -1,6 +1,6 @@
-# SiteSeeing Security Architecture, Audit Inventory & Operations Runbook
+# SiteSeeing Security Architecture, Public Launch Hardening & Cloud Runbook
 
-This document records SiteSeeing's complete security inventory, the hardening work completed across **Phase SEC-1 (Groups A–K)**, and the remaining operational controls that must be configured in Google Cloud Console and Firebase Console before production launch.
+This document records SiteSeeing's complete security inventory, the defense-in-depth protections implemented across **Phase SEC-1 (Groups A–K)** and the **Public LinkedIn Launch Hardening** pass (Application Firewall, Global AI Kill-Switch, Enforced CSP, Authenticated Link Previews, and Anti-Ransomware Integrity Storage), plus copy-paste **Google Cloud Armor**, **Firestore PITR/Backups**, and **Cloud Run** runbooks.
 
 - **Firebase Project ID**: `nice-agility-3bpf3`
 - **Firebase Auth Domain**: `nice-agility-3bpf3.firebaseapp.com`
@@ -12,196 +12,205 @@ This document records SiteSeeing's complete security inventory, the hardening wo
 
 ## 1. Security Audit Inventory
 
-### 1.1 API Endpoints (`/api/*`)
+### 1.1 Defense-in-Depth Request Layers
 
-All `/api/*` routes are wrapped in strict own-origin CORS (`server/securityHeaders.ts`), a `100kb` JSON body cap (`16kb` on `/api/csp-report`), prototype-pollution key rejection (`server/validation.ts`), and an Express deny-by-default Firebase ID token authentication barrier (`server/app.ts`) for every route outside the explicit public allowlist.
+1. **Layer 1 — HTTP Server Timeouts (`server.ts`)**: `headersTimeout: 10s`, `requestTimeout: 90s`, `keepAliveTimeout: 65s`, `maxHeadersCount: 64`, `dotfiles: 'deny'` on static assets, and clean `SIGTERM`/`SIGINT` graceful shutdown.
+2. **Layer 2 — Application Firewall & Auto-Ban (`server/firewall.ts`)**: Runs before JSON body parsing and rejects active banned IPs (`403 WAF_IP_BANNED`), disallowed HTTP methods (`405`), oversized URLs/headers/query params (`414`/`431`/`400`), non-JSON API write payloads (`415`), and exploit/scanner signatures (`.env`/`.git`/CMS/admin probes, path traversal, null bytes, JNDI headers, query XSS/SQLi/CMDi). Repeat high-severity probes automatically escalate IP bans (`15 min → 1 hour → 24 hours`).
+3. **Layer 3 — Enforced Browser Headers & Strict Own-Origin CORS (`server/securityHeaders.ts`)**: Enforced `Content-Security-Policy` by default (`CSP_ENFORCE=true`), `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, `X-Robots-Tag: noindex, nofollow` on public reports, and strict own-origin CORS (`403 CORS_FORBIDDEN` for third-party origins).
+4. **Layer 4 — Deny-by-Default Auth, Rate Limits & Global AI Circuit Breaker**: Only `/api/health`, `/api/csp-report`, and `/api/public/reports/:token` are signed-out public routes. Every other `/api/*` route—including `/api/link-preview`—requires a cryptographically verified RS256 Firebase ID token (with a 5-second cert-fetch timeout), `Cache-Control: no-store, private`, per-IP + per-user sliding rate limits, 5-minute repeat-hit cooldowns, and the **Global Daily AI Kill-Switch & Circuit Breaker** (`server/globalCircuitBreaker.ts`).
+5. **Layer 5 — Validated Handlers, Socket-Pinned Outbound Fetch & Tamper-Checked Storage**: Strict input validation (including `POST /api/workspace/import`), resolved-IP TCP/TLS socket pinning (`server/safeFetch.ts`), and SHA-256 tamper-checked `0o700`/`0o600` disk persistence with automatic corruption quarantine (`server/integrityStore.ts`).
+
+### 1.2 API Endpoints (`/api/*`)
 
 #### Public (Signed-Out) Allowlist
 
-| Method & Path | Rate-Limit Tier | App Check Hook | Purpose & Hardening |
-|---|---|---|---|
-| `GET /api/health` | `health` (per-IP) | Off | Minimal liveness probe (`{ ok: true, product: "SiteSeeing" }`). |
-| `POST /api/csp-report` | `health` (per-IP) | Off | Count-only Content-Security-Policy report collector (`16kb` max, strips query strings and bodies). |
-| `GET /api/link-preview` | `linkPreview` (per-IP) | When `APP_CHECK_ENFORCE=true` | Public URL metadata preview routed through central `safeFetch` with DNS validation, resolved-IP socket pinning, redirect re-validation, and byte/time caps. |
-| `GET /api/public/reports/:token` | `publicReport` (per-IP) | Off | Read-only shared client report by 192-bit CSPRNG token. Returns `X-Robots-Tag: noindex, nofollow` and `Cache-Control: no-store`. Strips owner email, UID, and private notes. |
+| Method & Path | Rate-Limit Tier | Purpose & Hardening |
+|---|---|---|
+| `GET /api/health` | `health` (per-IP) | Minimal liveness probe (`{ ok: true, product: "SiteSeeing" }`, `Cache-Control: no-store`). |
+| `POST /api/csp-report` | `health` (per-IP) | Count-only CSP violation collector (`16kb` max, directive names only). |
+| `GET /api/public/reports/:token` | `publicReport` (per-IP) | Read-only shared client report by 192-bit CSPRNG token (`X-Robots-Tag: noindex, nofollow`, `Cache-Control: no-store`, zero PII/notes). |
 
-#### Authenticated Routes (Verified RS256 Firebase ID Token Required)
+#### Authenticated Routes (Verified RS256 Firebase ID Token + `Cache-Control: no-store, private`)
 
 | Method & Path | Rate-Limit Tier | Purpose & Authorization |
 |---|---|---|
-| `GET /api/quota` | `standard` | Returns the caller's server-authoritative daily live-run quota. |
-| `POST /api/run` | `standard` + `gemini` | Runs live Gemini Flash prompt batch for an owned project; enforces server-side monotonic quota and cooldowns. |
-| `POST /api/ask-live` | `standard` + `gemini` | Runs a single live Gemini check; verifies caller owns `projectId` in Firestore before calling Gemini. |
-| `GET /api/page-check` | `standard` | Lists Page Check history and daily Page Check / PSI quota for an owned project. |
-| `POST /api/page-check` | `standard` + `pageCheck` | Fetches target HTML via `safeFetch`, runs deterministic checks + optional PageSpeed Insights, persists snapshot under caller's project. |
-| `GET /api/advisor` | `standard` | Reads Hybrid Advisor history and remaining daily turn quota for an owned project. |
-| `POST /api/advisor` | `standard` + `gemini` | Answers project questions via Gemini (or deterministic fallback) grounded in owned project evidence. |
-| `DELETE /api/advisor` | `standard` | Clears Advisor chat history for an owned project. |
-| `GET /api/shares` | `standard` | Lists active share links created by the authenticated caller. |
-| `POST /api/shares` | `standard` | Generates a 192-bit unguessable share link from a strictly sanitized client report snapshot. |
-| `DELETE /api/shares/:token` | `standard` | Immediately revokes a share link (verified owner-only). |
-| `DELETE /api/account/data` | `standard` | Permanently deletes all caller data across Firestore (`answers`, `prompts`, `pageChecks`, `advisorTurns`, `projects`, `users/{uid}`) and server disk stores (workspace, quota, share links). |
-| `GET /api/workspace`, `PUT /api/brand`, `PUT /api/prompts`, `POST /api/workspace/import` | `standard` | Per-UID isolated legacy workspace endpoints (`server/store.ts`). |
-| `POST /api/runs/preflight`, `POST /api/runs`, `POST /api/runs/:runId/paste`, `DELETE /api/runs/:runId` | `standard` (+ `gemini` on `/api/runs`) | Per-UID isolated run management and manual paste endpoints. |
-| `POST /api/fixes`, `PATCH /api/fixes/:fixId`, `DELETE /api/fixes/:fixId`, `POST /api/fixes/:fixId/verify` | `standard` | Per-UID isolated remediation fix tracking endpoints. |
-| `GET /api/budget` | `standard` | Per-UID isolated budget status endpoint. |
-| `GET /api/reports/workspace/json`, `GET /api/reports/:runId/markdown`, `GET /api/reports/:runId/json` | `standard` | Per-UID isolated report export endpoints. |
+| `GET /api/link-preview` | `standard` + `linkPreview` | Authenticated URL metadata preview routed through `safeFetch` with DNS validation, IP socket pinning, and redirect re-validation. |
+| `GET /api/quota` | `standard` | Returns caller's server-authoritative daily live-run quota plus global AI circuit-breaker status. |
+| `POST /api/run` | `standard` + `gemini` | Live Gemini Flash batch for an owned project; enforces per-user cap + global daily Gemini cap + `AI_KILL_SWITCH`. |
+| `POST /api/ask-live` | `standard` + `gemini` | Ad-hoc live Gemini check; verifies optional `projectId` ownership + per-user cap + global daily Gemini cap + `AI_KILL_SWITCH`. |
+| `GET /api/page-check`, `POST /api/page-check` | `standard` (+ `pageCheck` on POST) | Domain-allowlisted `safeFetch` HTML audit + optional PageSpeed Insights; enforces per-user and global daily caps. |
+| `GET /api/advisor`, `POST /api/advisor`, `DELETE /api/advisor` | `standard` (+ `gemini` on POST) | Grounded Hybrid Advisor; gracefully falls back to verified rule-based Content Brief cards if per-user cap, global cap, or `AI_KILL_SWITCH` triggers. |
+| `GET /api/shares`, `POST /api/shares`, `DELETE /api/shares/:token` | `standard` | Owner-only management and instant revocation of 192-bit share links. |
+| `DELETE /api/account/data` | `standard` | Deletes all caller data across Firestore (`answers`, `prompts`, `pageChecks`, `advisorTurns`, `projects`, `users/{uid}`) and server disk stores (workspace, quota, share links). |
+| `GET /api/workspace`, `PUT /api/brand`, `PUT /api/prompts`, `POST /api/workspace/import` | `standard` | Per-UID isolated workspace endpoints with strict schema & safe-URL validation on every field (including imported runs & fixes). |
+| `POST /api/runs/preflight`, `POST /api/runs`, `POST /api/runs/:runId/paste`, `DELETE /api/runs/:runId` | `standard` (+ `gemini` on `/api/runs`) | Per-UID isolated run management protected by per-user + global Gemini circuit breaker. |
+| `POST /api/fixes`, `PATCH /api/fixes/:fixId`, `DELETE /api/fixes/:fixId`, `POST /api/fixes/:fixId/verify`, `GET /api/budget`, `GET /api/reports/*` | `standard` | Per-UID isolated remediation fix tracking, budget status, and report exports. |
 
 ---
 
-### 1.2 Secrets & Environment Variables
+### 1.3 Secrets & Environment Variables
 
-| Variable / Identifier | Scope | Required | Notes |
+| Variable / Identifier | Scope | Default / Required | Notes |
 |---|---|---|---|
-| `GEMINI_API_KEY` | Server-only (`process.env`) | Yes (for live runs / AI Advisor) | Never prefixed with `VITE_`; never referenced in `ui/`, `src/`, or `dist/`. |
+| `GEMINI_API_KEY` | Server-only (`process.env`) | Required for live AI | Never prefixed with `VITE_`; never referenced in `ui/`, `src/`, or `dist/`. |
 | `PAGESPEED_API_KEY` | Server-only (`process.env`) | Optional | Used server-side only by Page Check Lighthouse enrichment. |
 | `APP_URL` | Server-only (`process.env`) | Auto-injected | Used for strict own-origin CORS allowlisting. |
-| `CSP_ENFORCE` | Server-only (`process.env`) | Optional (default `"false"`) | `"false"` sends `Content-Security-Policy-Report-Only`; `"true"` enforces `Content-Security-Policy`. |
-| `APP_CHECK_ENFORCE` | Server-only (`process.env`) | Optional (default `"false"`) | `"true"` requires verified `X-Firebase-AppCheck` JWTs on protected API routes. |
-| `FIREBASE_PROJECT_NUMBER` | Server-only (`process.env`) | Required when `APP_CHECK_ENFORCE="true"` | Numeric GCP project number used to verify App Check `aud` claims. |
-| `VITE_ENABLE_DEV_TOOLS` | Build-time optional flag | Optional (default unset) | Never set in production. When unset, Vite removes `AnalysisDebugPanel` and the `Developer tools` button from `dist/`. |
-| Firebase Web `apiKey` (`AIzaSy...lIeI`) | Public client config (`firebase-applet-config.json`) | Public identifier | Safe to ship in browser config **only when restricted by HTTP referrer and API allowlist** in Google Cloud Console (see Section 3). |
+| `CSP_ENFORCE` | Server-only (`process.env`) | `"true"` (enforced) | Set to `"false"` only for temporary Report-Only debugging. |
+| `AI_KILL_SWITCH` | Server-only (`process.env`) | `"false"` | Set to `"true"` to pause all billable Gemini calls instantly while keeping Demo Mode & deterministic tools online. |
+| `GLOBAL_DAILY_GEMINI_CAP` | Server-only (`process.env`) | `"250"` | Hard daily UTC ceiling on Gemini calls across all users combined. |
+| `GLOBAL_DAILY_PSI_CAP` | Server-only (`process.env`) | `"100"` | Hard daily UTC ceiling on PageSpeed Insights calls across all users. |
+| `GLOBAL_DAILY_PAGECHECK_CAP` | Server-only (`process.env`) | `"300"` | Hard daily UTC ceiling on Page Check executions across all users. |
+| `APP_CHECK_ENFORCE` | Server-only (`process.env`) | `"false"` | Flip to `"true"` after registering reCAPTCHA in Firebase App Check. |
+| `FIREBASE_PROJECT_NUMBER` | Server-only (`process.env`) | Required for App Check | Numeric GCP project number for App Check `aud` claim verification. |
+| Firebase Web `apiKey` (`AIzaSy...lIeI`) | Public browser config | Public identifier | Must be restricted by HTTP referrer + API allowlist in Google Cloud Console (Section 3). |
 
 ---
 
-### 1.3 Data Stores (Firestore Collections & Server Disk Stores)
+### 1.4 Data Stores & Anti-Ransomware Controls
 
-#### Firestore (`firestore.rules` — Deny-by-Default)
+- **Zero Shell / Dynamic Code Execution**: Zero uses of `child_process`, `exec`, `spawn`, `eval`, `new Function`, or arbitrary file uploads anywhere in the codebase.
+- **Tamper-Checked Server Disk Stores (`.data/`, ignored by git)**:
+  - `.data/quotas/{uid}.json` & `.data/quotas/_global.json` (per-user + global daily caps, 256 KB max)
+  - `.data/workspaces/{uid}.json` (per-UID workspaces, 2 MB max)
+  - `.data/shares/shares.json` (192-bit share links, 2 MB max)
+  - All disk stores use `server/integrityStore.ts`: `0o700` directory mode, `0o600` file mode, atomic temp-file rename, SHA-256 tamper envelopes checked via `crypto.timingSafeEqual`, and automatic `.corrupt.<ts>` quarantine on tampering/corruption.
+- **Firestore Rules (`firestore.rules`, deployed & linted)**: Deny-by-default (`match /{document=**} { allow read, write: if false; }`), verified-email owner checks on `/users/{uid}`, `/projects/{projectId}`, `/prompts/{promptId}`, `/answers/{answerId}`, immutable `/pageChecks` and `/advisorTurns`, client writes denied on `/quota` and `/featureQuota`, and deny-all on `/sharedReports` and `/leads`.
 
-| Collection Path | Read Access | Write Access | Key Constraints |
+---
+
+## 2. Security Risk Register & Final Status
+
+| Area | Severity | Protection Implemented | Status |
 |---|---|---|---|
-| `/users/{userId}` | Owner `get` only (`list` denied) | Verified owner only | Strict schema, immutable `ownerUid`/`createdAt`, server timestamp check. |
-| `/users/{userId}/quota/{dateUtc}` | Owner `get` only (`list` denied) | **Denied for clients** | Server-authoritative quota enforcement in `server/quotaStore.ts`. |
-| `/users/{userId}/featureQuota/{dateKey}` | Owner `get` only (`list` denied) | **Denied for clients** | Server-authoritative Page Check / PSI / Advisor caps. |
-| `/projects/{projectId}` | Owner `get`/`list` only | Verified owner only | Bounded arrays (`aliases <= 20`, `keyFacts <= 6`, `competitors <= 5`), strict allowed-field diffs. |
-| `/projects/{projectId}/pageChecks/{checkId}` | Owner `get`/`list` only | Verified owner `create`/`delete` (`update` denied) | Verified via `ownsProject(projectId)`, validated `http(s)` URL and bounded findings. |
-| `/projects/{projectId}/advisorTurns/{turnId}` | Owner `get`/`list` only | Verified owner `create`/`delete` (`update` denied) | Verified via `ownsProject(projectId)`, bounded prompt/reply lengths. |
-| `/prompts/{promptId}` | Owner `get`/`list` only | Verified owner only | Parent project ownership verified on `create`; `projectId` immutable on `update`. |
-| `/answers/{answerId}` | Owner `get`/`list` only | Verified owner only | Parent project ownership verified on `create`; `text` capped at 20,000 chars; `http(s)` URL validation. |
-| `/sharedReports/{token}` | **Denied for clients** | **Denied for clients** | Reserved server-only path. |
-| `/leads/{leadId}` | **Denied for clients** | **Denied for clients** | Reserved server-only path. |
-
-#### Server Disk Stores (`.data/`, excluded via `.gitignore`)
-
-| Store Path | Module | Purpose & Isolation |
-|---|---|---|
-| `.data/quotas/{uid}.json` | `server/quotaStore.ts` | Atomic, monotonic per-user daily counters (live runs, Page Checks, PSI calls, Advisor turns). |
-| `.data/workspaces/{uid}.json` | `server/store.ts` | Per-UID isolated legacy workspace files with strict UID path sanitization. |
-| `.data/shares/shares.json` | `server/shareStore.ts` | Atomic store for 192-bit token share snapshots with expiry and owner-only revoke. |
+| Unauthenticated APIs & cross-user isolation | Critical | Deny-by-default RS256 Firebase auth on `/api/*` (including `/api/link-preview`), per-UID disk isolation, Firestore ownership checks. | **Fixed** |
+| Automated scanners, exploit payloads & bots | High | Layer-7 `ApplicationFirewall` blocking dotfiles, CMS/admin probes, traversal, JNDI, query SQLi/XSS/CMDi, bad HTTP methods (`405`), non-JSON writes (`415`), plus escalating IP bans (`15m → 1h → 24h`). | **Fixed** |
+| Viral traffic / runaway Gemini spend | High | Disk-persisted `GlobalCircuitBreaker` across all Gemini/PSI/PageCheck routes + instant `AI_KILL_SWITCH` + per-user caps + 5-minute cooldowns. | **Fixed** |
+| Outbound URL fetches (SSRF / DNS rebinding) | High | Central `safeFetch` with private/loopback/link-local/metadata/NAT64 blocking, resolved-IP TCP/TLS socket pinning, max 3 re-validated redirects, byte/time/MIME caps. | **Fixed** |
+| Ransomware / disk tampering & unvalidated imports | High | `0o700`/`0o600` SHA-256 tamper-checked storage with auto-quarantine, byte ceilings, strict schema/URL validation on `POST /api/workspace/import`, zero shell/upload sinks. | **Fixed** |
+| Browser XSS, clickjacking, MIME sniffing & CSRF | Medium | Enforced `Content-Security-Policy` by default (zero inline scripts), HSTS, `nosniff`, `COOP`, strict own-origin CORS (`403`), `Cache-Control: no-store, private` on authenticated APIs, URL & CSV formula sanitization. | **Fixed** |
+| Slowloris / connection exhaustion | Medium | Strict Node HTTP server timeouts (`headersTimeout`, `requestTimeout`, `keepAliveTimeout`, `maxHeadersCount`) + 5s auth cert-fetch timeout + graceful shutdown. | **Fixed** |
+| Supply-chain dependencies & secret hygiene | High | `bun audit` verified **0 vulnerabilities** across 461 packages; automated tests confirm zero secrets and zero developer tools in `dist/`. | **Fixed** |
+| Privacy logs, self-service deletion & share links | Medium | Count-only hashed-UID logging, `DELETE /api/account/data`, 192-bit revocable share links with `noindex, nofollow` and zero PII. | **Fixed** |
+| Edge DDoS/WAF, Cloud Run caps, API key lock & PITR backups | High | Copy-paste Google Cloud Console & `gcloud` runbooks below. | **Needs your action in Cloud Console** |
 
 ---
 
-### 1.4 Outbound Network Calls
+## 3. Pre-LinkedIn Launch Checklist (Google Cloud & Firebase Console)
 
-| Destination | Caller | Protection |
-|---|---|---|
-| Gemini API (`@google/genai`) | `engines/gemini.ts`, `server/routes/advisor.ts` | Server-only `GEMINI_API_KEY`, per-user + per-IP rate limits, daily quota caps, temporary cooldowns. |
-| Google PageSpeed Insights API | `server/pageSpeed.ts` | Server-only `PAGESPEED_API_KEY`, URL pre-validated by `safeFetch` rules, daily PSI cap. |
-| Google JWKS / Secure Token Certs | `server/firebaseAuth.ts`, `server/appCheck.ts` | Fixed official Google HTTPS endpoints for RS256 signature verification. |
-| Cloud Firestore REST API | `server/firestoreRest.ts` | Called using the verified caller's own Firebase ID token (never elevated admin privileges). |
-| User-supplied URLs (Link Preview & Page Check) | `server/safeFetch.ts` | `http:`/`https:` only, credentialed URLs blocked, DNS resolution validated against private/loopback/link-local/metadata/NAT64 ranges, real TCP/TLS socket pinned to validated IP (preserving `Host` + TLS SNI), per-hop redirect re-validation (max 3 hops), 5s timeout, strict byte and MIME-type caps. |
+Complete these actions in Google Cloud Console before posting publicly on LinkedIn:
 
----
+### 3.1 Cap Cloud Run Scaling & Harden Runtime
+Run or apply in **Google Cloud Console → Cloud Run → Edit & Deploy New Revision**:
+- **Maximum instances**: `3` (or `5`)
+- **Maximum concurrent requests per instance**: `40`
+- **Request timeout**: `90s`
+- **Dedicated least-privilege service account**: Do NOT use the default Compute Engine Editor service account; create a minimal service account with only the permissions the container needs (none needed for Firestore since calls use caller Firebase ID tokens).
+- **Environment variables**: Verify `CSP_ENFORCE=true`, `GLOBAL_DAILY_GEMINI_CAP=250`, `AI_KILL_SWITCH=false` (flip to `true` anytime to pause live AI immediately).
 
-### 1.5 User Input & Output Safety Boundaries
-
-- **HTML/XSS**: Zero uses of `dangerouslySetInnerHTML`, `innerHTML`, `outerHTML`, `document.write`, or `eval` across the entire UI.
-- **URL Safety**: All user-supplied and AI-returned URLs pass through `analysis/urlSafety.ts` (`toSafeHttpUrl` / `sanitizeHttpUrlList`), blocking `javascript:`, `data:`, `vbscript:`, and `file:` schemes before rendering or storage.
-- **CSV Export Safety**: `analysis/csvSafety.ts` neutralizes spreadsheet formula-injection prefixes (`=`, `+`, `-`, `@`, tab, CR) on every exported CSV cell.
-- **JSON Validation**: `server/validation.ts` rejects non-object write payloads and strips/blocks `__proto__`, `constructor`, and `prototype` keys recursively.
-- **Pasted Answer Limit**: Capped at `20,000` characters both in client validation (`MAX_PASTED_ANSWER_CHARS`) and in `firestore.rules`.
-
----
-
-## 2. Security Risk Register & Final Status (Phase SEC-1)
-
-| Group | Risk / Issue | Severity | Location | Abuse Scenario | Remediation Implemented | Final Status |
-|---|---|---|---|---|---|---|
-| A | Unauthenticated legacy `/api/*` routes & shared workspace | Critical | `server/app.ts`, `server/store.ts` | Anonymous users could read/overwrite workspace data or trigger server-side Gemini runs. | Added deny-by-default RS256 Firebase ID token barrier on `/api/*`, explicit public allowlist, per-UID isolated workspace storage, and Firestore project ownership check on `/api/ask-live`. | **Fixed** |
-| B | Client-writable Firestore quota counters & oversized answer writes | High | `firestore.rules`, `server/quotaStore.ts` | Signed-in user could reset their own daily Gemini/Page Check quota in Firestore or write unbounded documents. | Denied all client writes to `/quota` and `/featureQuota`, moved monotonic quota tracking to server disk store, added 20 KB answer text limit, and deployed updated `firestore.rules`. | **Fixed** |
-| C | Missing rate limits, body size caps & prototype pollution checks | High | `server/rateLimiter.ts`, `server/app.ts`, `server/validation.ts` | Automated scripts could exhaust Gemini budget, send multi-MB payloads, or inject `__proto__` keys. | Added tiered per-IP + per-user rate limiter (`AbuseGuard`) with 5-minute cooldown after 3 cap/rate strikes, `100kb` JSON cap, prototype-pollution guard, and App Check verifier hook. | **Fixed** |
-| D | Unsafe URL schemes & CSV formula injection | Medium | `analysis/urlSafety.ts`, `analysis/csvSafety.ts`, UI views | Untrusted links could inject `javascript:` URLs; exported CSVs opened in Excel could execute formulas. | Enforced `http:`/`https:`-only URL sanitization across UI & server and neutralized spreadsheet formula characters in CSV exports. | **Fixed** |
-| E | Outbound URL fetch bypasses (DNS rebinding, redirect hops, private IPs) | High | `server/safeFetch.ts`, `server/urlGuard.ts`, `server/pageCheckFetch.ts` | Attacker could point Link Preview or Page Check at Cloud Run metadata (`169.254.169.254`) or internal services via redirects or DNS rebinding. | Built central `safeFetch` pinning TCP/TLS sockets to validated public IPs with preserved SNI/`Host`, re-validating every redirect hop (max 3), blocking all private/link-local/NAT64 ranges, and capping bytes/time/MIME types. | **Fixed** |
-| F | Secret leakage into repo or client `dist/` bundle | High | `.env.example`, `.gitignore`, `server/__tests__/secretsHygiene.test.ts` | Accidental inclusion of `GEMINI_API_KEY` or `.data/` files in git or built JS bundles. | Verified 0 private keys in repo and `dist/`, ignored `.data/` and `.env*`, and added automated secret-scanning tests. | **Fixed** |
-| G | Missing browser security headers, inline boot script & permissive CORS | Medium | `index.html`, `public/theme-init.js`, `server/securityHeaders.ts` | Cross-origin sites could call API endpoints; inline scripts prevented strict CSP; missing clickjacking/MIME/referrer headers. | Externalized theme bootstrap script, added HSTS, `nosniff`, `Referrer-Policy`, `Permissions-Policy`, `COOP`, `X-Robots-Tag` on public reports, strict own-origin CORS, and Report-Only CSP. | **Fixed** (Enforcement: **Needs my action in the Cloud console**) |
-| H | Vulnerable transitive npm packages & unused dev tooling | High | `package.json`, `bun.lock` | Known flaws in transitive `cross-spawn`, `websocket-driver`, and `@grpc/grpc-js`. | Removed unused `autoprefixer`/`esbuild`, added `@grpc/grpc-js` override (`^1.13.6`), refreshed lockfile; `bun audit` reports **0 vulnerabilities** across 461 packages. | **Fixed** |
-| I | PII in client/server error logs & missing self-service data deletion | Medium | `server/securityLog.ts`, `ui/firebase/client.ts`, `server/routes/account.ts`, `ui/components/PrivacyAccountModal.tsx` | Emails, UIDs, or raw upstream URLs could leak into logs; users had no in-app way to delete all stored account data. | Added count-only hashed-UID security logger, scrubbed PII from client error logs, removed prod stack logs, and shipped `DELETE /api/account/data` + Privacy & Account modal. | **Fixed** |
-| J | Insecure or indexable public client report sharing | Medium | `server/shareStore.ts`, `server/routes/shares.ts`, `ui/views/SharedReportView.tsx` | Predictable share IDs, search-engine indexing, or leakage of owner email/notes in shared views. | Implemented 192-bit CSPRNG share tokens, optional expiry, instant owner-only revocation, strict allowlist snapshot sanitization, per-IP rate limiting, and `noindex, nofollow` headers/meta. | **Fixed** |
-| K | Developer debug panel shipping in production bundle | Low | `ui/views/DashboardView.tsx`, `ui/views/DashboardPlaceholderView.tsx` | Internal `AnalysisDebugPanel` and `Developer tools` toggle exposed in production builds. | Gated behind `import.meta.env.DEV \|\| import.meta.env.VITE_ENABLE_DEV_TOOLS === 'true'` with lazy loading so Vite tree-shakes both out of `dist/`; verified by automated `dist/` test. | **Fixed** |
-| Ops | Uncapped Cloud Run scaling & billing runaway protection | High | Google Cloud Console | Traffic spike or sustained abuse could scale Cloud Run instances beyond budget. | Documented Cloud Run `--max-instances` and Cloud Billing budget alert setup below. | **Needs my action in the Cloud console** |
-| Ops | Unrestricted Firebase Web API key (`AIzaSy...lIeI`) | Medium | Google Cloud Console (Credentials) | Key copied from browser bundle could be reused from unauthorized websites or against unintended Google APIs. | Documented exact HTTP referrer & API restriction steps below. | **Needs my action in the Cloud console** |
-| Ops | App Check enforcement currently off (`APP_CHECK_ENFORCE=false`) | Medium | Firebase Console + Cloud Run env | Automated non-browser clients with a valid Firebase account could still hit protected routes without browser attestation. | Server verifier (`server/appCheck.ts`) is implemented and tested; flip `APP_CHECK_ENFORCE=true` after registering reCAPTCHA in Firebase Console. | **Needs my action in the Cloud console** |
-
----
-
-## 3. Required Actions in Google Cloud & Firebase Console
-
-Complete these five console actions before opening SiteSeeing to external users:
-
-### 3.1 Cap Cloud Run Scaling (`max-instances`)
-1. Open **Google Cloud Console → Cloud Run → select the SiteSeeing service → Edit & Deploy New Revision**.
-2. Under **Capacity / Autoscaling**:
-   - Set **Maximum number of instances** to `3` (or `5` for higher traffic).
-   - Set **Maximum concurrent requests per instance** to `40`.
-   - Set **Request timeout** to `60s`.
-3. Deploy the revision. This guarantees a hard ceiling on compute spend even under sustained automated traffic.
+```bash
+gcloud run services update <YOUR_CLOUD_RUN_SERVICE> \
+  --project=nice-agility-3bpf3 \
+  --region=asia-southeast1 \
+  --max-instances=3 \
+  --concurrency=40 \
+  --timeout=90 \
+  --update-env-vars="CSP_ENFORCE=true,GLOBAL_DAILY_GEMINI_CAP=250,AI_KILL_SWITCH=false"
+```
 
 ### 3.2 Configure Cloud Billing Budget Alerts
 1. Open **Google Cloud Console → Billing → Budgets & alerts → Create budget**.
-2. Scope to project `nice-agility-3bpf3` (and Gemini API / Cloud Run services).
-3. Set a comfortable monthly target amount (for example `$10`, `$25`, or `$50`).
-4. Add email notification thresholds at **50%**, **80%**, and **100%** of actual and forecasted spend.
+2. Scope to project `nice-agility-3bpf3`.
+3. Set a monthly cap (for example `$15` or `$25`) with email alerts at **50%**, **80%**, and **100%** of actual and forecasted spend.
 
 ### 3.3 Restrict the Firebase Web API Key (`AIzaSy...lIeI`)
-The Firebase Web `apiKey` in `firebase-applet-config.json` is a public client identifier, not a private secret, but it **must** be locked down in Google Cloud Console:
-1. Open **Google Cloud Console → APIs & Services → Credentials**.
-2. Select the browser API key ending in `lIeI`.
-3. Under **Application restrictions → Websites (HTTP referrers)**, add ONLY:
+1. Open **Google Cloud Console → APIs & Services → Credentials** and select the browser key ending in `lIeI`.
+2. **Application restrictions → Websites (HTTP referrers)**: allow ONLY:
    - `https://ais-dev-gggwxluhgojrud56evdijz-983517743711.asia-southeast1.run.app/*`
    - `https://ais-pre-gggwxluhgojrud56evdijz-983517743711.asia-southeast1.run.app/*`
-   - `https://<your-custom-production-domain>/*` (if using a custom domain)
-   - `http://localhost:3000/*` (for local development)
-4. Under **API restrictions → Restrict key**, allow **ONLY** these APIs:
-   - Identity Toolkit API (Firebase Auth)
-   - Token Service API
-   - Cloud Firestore API
-   - Firebase Installations API
-   - Firebase App Check API
-   - **Do NOT allow** the Generative Language API (Gemini) or PageSpeed Insights API on this key.
-5. Click **Save**.
-
-### 3.4 Switch Content-Security-Policy from Report-Only to Enforced
-CSP is intentionally running in Report-Only mode (`CSP_ENFORCE=false`) so you can verify normal flows first:
-1. Click through every normal flow in the deployed app (Google Sign-In popup/redirect, Dashboard, Live Run, Answers, Page Check, Advisor, Client Reports, Shared Report link, Link Previews) while checking browser DevTools Console for any `Content-Security-Policy-Report-Only` warnings.
-2. Once zero unexpected violations appear, set `CSP_ENFORCE=true` in your Cloud Run service environment variables and redeploy.
-3. The server will automatically switch from `Content-Security-Policy-Report-Only` to enforced `Content-Security-Policy` with zero code changes required.
-
-### 3.5 Enable Firebase App Check (`APP_CHECK_ENFORCE=true`)
-1. Open **Firebase Console → App Check** for project `nice-agility-3bpf3`.
-2. Register the SiteSeeing web app with **reCAPTCHA Enterprise** (or reCAPTCHA v3) and configure your allowed domains.
-3. Initialize `initializeAppCheck` in `ui/firebase/client.ts` and send the App Check token in the `X-Firebase-AppCheck` header on `/api/*` requests.
-4. Set `FIREBASE_PROJECT_NUMBER=<your-numeric-project-number>` and `APP_CHECK_ENFORCE=true` in Cloud Run environment variables.
-5. Verify sign-in, live runs, page checks, and link previews work normally, then optionally enable App Check enforcement for Cloud Firestore in the Firebase Console.
+   - `https://<your-custom-domain>/*` (if attached)
+   - `http://localhost:3000/*`
+3. **API restrictions → Restrict key**: allow ONLY Identity Toolkit API, Token Service API, Cloud Firestore API, Firebase Installations API, and Firebase App Check API (**never** Generative Language / Gemini API).
 
 ---
 
-## 4. Verification Commands
+## 4. Edge Firewall (Cloud Armor) & Anti-Ransomware Backup Runbook
 
-Run these commands locally or in CI after any security-relevant change:
+### 4.1 Google Cloud Armor Edge WAF & Volumetric DDoS Protection
+If you put a custom domain + Google Cloud Global External Application Load Balancer in front of Cloud Run, attach a Cloud Armor security policy with preconfigured OWASP ModSecurity rules and edge rate limiting:
 
 ```bash
-# TypeScript static typecheck
-npm run lint
+# 1. Create the Cloud Armor edge WAF policy
+gcloud compute security-policies create siteseeing-edge-waf \
+  --project=nice-agility-3bpf3 \
+  --description="Edge WAF & DDoS protection for SiteSeeing"
 
-# Full automated security, analysis, and server test suite
-npm test
+# 2. Block SQL injection & XSS at the Google edge (before Cloud Run is even invoked)
+gcloud compute security-policies rules create 1000 \
+  --project=nice-agility-3bpf3 \
+  --security-policy=siteseeing-edge-waf \
+  --expression="evaluatePreconfiguredWaf('sqli-v33-stable') || evaluatePreconfiguredWaf('xss-v33-stable')" \
+  --action=deny-403 \
+  --description="Block OWASP SQLi and XSS signatures at edge"
 
-# Production client bundle build (also verifies dev tools & secrets stay out of dist/)
-npm run build
+# 3. Block Local File Inclusion (LFI), Remote Code Execution (RCE), and Scanner Probes
+gcloud compute security-policies rules create 1100 \
+  --project=nice-agility-3bpf3 \
+  --security-policy=siteseeing-edge-waf \
+  --expression="evaluatePreconfiguredWaf('lfi-v33-stable') || evaluatePreconfiguredWaf('rce-v33-stable') || evaluatePreconfiguredWaf('scannerdetection-v33-stable')" \
+  --action=deny-403 \
+  --description="Block LFI, RCE, and vulnerability scanners at edge"
 
-# Firestore security rules static linter
-npm run lint:rules
+# 4. Edge per-IP rate limiting (auto-ban 10 minutes on flood > 120 req/min)
+gcloud compute security-policies rules create 2000 \
+  --project=nice-agility-3bpf3 \
+  --security-policy=siteseeing-edge-waf \
+  --src-ip-ranges="*" \
+  --action=rate-based-ban \
+  --rate-limit-threshold-count=120 \
+  --rate-limit-threshold-interval-sec=60 \
+  --conform-action=allow \
+  --exceed-action=deny-429 \
+  --enforce-on-key=IP \
+  --ban-duration-sec=600 \
+  --description="Edge DDoS rate-based IP ban"
 
-# Dependency vulnerability audit
-bun audit
+# 5. Attach policy to your Cloud Run serverless NEG backend service
+gcloud compute backend-services update <YOUR_BACKEND_SERVICE> \
+  --project=nice-agility-3bpf3 \
+  --global \
+  --security-policy=siteseeing-edge-waf
+```
+
+### 4.2 Anti-Ransomware Firestore Recovery (PITR + Daily Immutable Backups)
+Enable Point-in-Time Recovery (PITR) and automated daily backups so even a worst-case account compromise or destructive bug can be rolled back cleanly:
+
+```bash
+# 1. Enable Firestore Point-in-Time Recovery (PITR — 7-day minute-level rollback)
+gcloud firestore databases update \
+  --project=nice-agility-3bpf3 \
+  --database=ai-studio-sightline-420128f9-bb8a-4212-aee5-934b6df35966 \
+  --enable-pitr
+
+# 2. Create a daily managed Firestore backup schedule (retained for 14 days)
+gcloud firestore backups schedules create \
+  --project=nice-agility-3bpf3 \
+  --database=ai-studio-sightline-420128f9-bb8a-4212-aee5-934b6df35966 \
+  --recurrence=daily \
+  --retention=14d
+
+# 3. Enable Firebase App Check (optional extra bot barrier)
+# Register your web app with reCAPTCHA Enterprise in Firebase Console -> App Check,
+# then flip APP_CHECK_ENFORCE=true and set FIREBASE_PROJECT_NUMBER in Cloud Run.
+```
+
+---
+
+## 5. Verification Commands
+
+```bash
+npm run lint         # TypeScript static typecheck
+npm test             # Full security, WAF, circuit-breaker, and analysis test suite
+npm run build        # Production client bundle build (verified clean of secrets & dev tools)
+npm run lint:rules   # Firestore security rules linter
+bun audit            # Dependency vulnerability audit
 ```
