@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 
-export type AppRoute = 'landing' | 'app' | 'signin' | 'report';
+export type AppRoute = 'landing' | 'app' | 'signin' | 'report' | 'about';
 
 export interface ParsedHashRoute {
   route: AppRoute;
@@ -9,14 +9,31 @@ export interface ParsedHashRoute {
   reportToken: string | null;
 }
 
-function parseHash(rawHash: string): ParsedHashRoute {
-  const cleaned = (rawHash || '').replace(/^#/, '');
-  const [pathPart, queryPart = ''] = cleaned.split('?');
-  const normalizedPath = (pathPart || '/').replace(/\/+$/, '') || '/';
+function parseRouteLocation(rawHash: string, rawPathname = '/'): ParsedHashRoute {
+  const cleanedHash = (rawHash || '').replace(/^#/, '');
+  const [hashPathPart, queryPart = ''] = cleanedHash.split('?');
+  const normalizedHashPath = (hashPathPart || '').replace(/\/+$/, '');
+  const normalizedPathname = (rawPathname || '/').replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(queryPart);
 
-  if (normalizedPath.startsWith('/report/')) {
-    const token = normalizedPath.slice('/report/'.length).trim();
+  // Clean pathname or hash for /about
+  if (normalizedHashPath === '/about' || (!normalizedHashPath && normalizedPathname === '/about')) {
+    return {
+      route: 'about',
+      autoMock: false,
+      tab: null,
+      reportToken: null,
+    };
+  }
+
+  // Clean pathname or hash for /report/:token
+  const reportSource = normalizedHashPath.startsWith('/report/')
+    ? normalizedHashPath
+    : !normalizedHashPath && normalizedPathname.startsWith('/report/')
+      ? normalizedPathname
+      : null;
+  if (reportSource) {
+    const token = reportSource.slice('/report/'.length).trim();
     if (token) {
       return {
         route: 'report',
@@ -27,7 +44,7 @@ function parseHash(rawHash: string): ParsedHashRoute {
     }
   }
 
-  if (normalizedPath === '/signin' || normalizedPath === '/sign-in') {
+  if (normalizedHashPath === '/signin' || normalizedHashPath === '/sign-in') {
     return {
       route: 'signin',
       autoMock: false,
@@ -36,9 +53,9 @@ function parseHash(rawHash: string): ParsedHashRoute {
     };
   }
 
-  if (normalizedPath === '/app' || normalizedPath.startsWith('/app/')) {
-    const subTab = normalizedPath.startsWith('/app/')
-      ? normalizedPath.slice('/app/'.length)
+  if (normalizedHashPath === '/app' || normalizedHashPath.startsWith('/app/')) {
+    const subTab = normalizedHashPath.startsWith('/app/')
+      ? normalizedHashPath.slice('/app/'.length)
       : params.get('tab');
     return {
       route: 'app',
@@ -56,38 +73,56 @@ function parseHash(rawHash: string): ParsedHashRoute {
   };
 }
 
+function readWindowRoute(): ParsedHashRoute {
+  if (typeof window === 'undefined') {
+    return { route: 'landing', autoMock: false, tab: null, reportToken: null };
+  }
+  return parseRouteLocation(window.location.hash, window.location.pathname);
+}
+
 export function useHashRoute() {
-  const [state, setState] = useState<ParsedHashRoute>(() =>
-    typeof window !== 'undefined'
-      ? parseHash(window.location.hash)
-      : { route: 'landing', autoMock: false, tab: null, reportToken: null }
-  );
+  const [state, setState] = useState<ParsedHashRoute>(readWindowRoute);
 
   useEffect(() => {
-    const onHashChange = () => {
-      setState(parseHash(window.location.hash));
+    const syncRoute = () => {
+      setState(readWindowRoute());
     };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
+    window.addEventListener('hashchange', syncRoute);
+    window.addEventListener('popstate', syncRoute);
+    return () => {
+      window.removeEventListener('hashchange', syncRoute);
+      window.removeEventListener('popstate', syncRoute);
+    };
   }, []);
 
   const navigateToLanding = useCallback(() => {
     if (typeof window === 'undefined') return;
-    if (window.location.hash !== '#/' && window.location.hash !== '') {
+    if (window.location.pathname !== '/') {
+      window.history.pushState({}, '', '/');
+    } else if (window.location.hash !== '#/' && window.location.hash !== '') {
       window.location.hash = '#/';
-    } else {
-      setState({ route: 'landing', autoMock: false, tab: null, reportToken: null });
     }
+    setState({ route: 'landing', autoMock: false, tab: null, reportToken: null });
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, []);
+
+  const navigateToAbout = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    if (window.location.pathname !== '/about' || window.location.hash) {
+      window.history.pushState({}, '', '/about');
+    }
+    setState({ route: 'about', autoMock: false, tab: null, reportToken: null });
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
   const navigateToSignIn = useCallback(() => {
     if (typeof window === 'undefined') return;
-    if (window.location.hash !== '#/signin') {
+    if (window.location.pathname !== '/') {
+      window.history.pushState({}, '', '/#/signin');
+    } else if (window.location.hash !== '#/signin') {
       window.location.hash = '#/signin';
-    } else {
-      setState({ route: 'signin', autoMock: false, tab: null, reportToken: null });
     }
+    setState({ route: 'signin', autoMock: false, tab: null, reportToken: null });
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
@@ -98,17 +133,19 @@ export function useHashRoute() {
     if (opts?.tab) params.set('tab', opts.tab);
     const qs = params.toString();
     const targetHash = qs ? `#/app?${qs}` : '#/app';
-    if (window.location.hash === targetHash) {
-      setState(parseHash(targetHash));
-    } else {
+    if (window.location.pathname !== '/') {
+      window.history.pushState({}, '', `/${targetHash}`);
+    } else if (window.location.hash !== targetHash) {
       window.location.hash = targetHash;
     }
+    setState(parseRouteLocation(targetHash, '/'));
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
   return {
     ...state,
     navigateToLanding,
+    navigateToAbout,
     navigateToSignIn,
     navigateToApp,
   };

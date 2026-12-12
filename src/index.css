@@ -493,6 +493,108 @@ html:not([data-motion='off']) .btn-secondary-draw:hover:not(:disabled) .arrow-sl
   background-size: 22px 22px;
 }
 
+/* ==========================================================================
+   About Page Scoped Utilities (compositor-only transform & opacity)
+   ========================================================================== */
+
+.about-card-lift {
+  transition:
+    transform 200ms var(--ease-settle),
+    border-color 200ms var(--ease-settle),
+    box-shadow 200ms var(--ease-settle);
+}
+
+html:not([data-motion='off']) .about-card-lift:hover {
+  transform: translate3d(0, -1.5px, 0);
+}
+
+.about-link-underline {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.about-link-underline::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -2px;
+  height: 1.5px;
+  background-color: var(--accent);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 200ms var(--ease-settle);
+}
+
+html:not([data-motion='off']) .about-link-underline:hover::after,
+html:not([data-motion='off']) .about-link-underline:focus-visible::after {
+  transform: scaleX(1);
+}
+
+/* 3D Research Flip Cards (Full mode: 3D rotateY; Calm/Off: clean flat reveal) */
+.about-flip-scene {
+  perspective: 1100px;
+}
+
+.about-flip-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  transition: transform 300ms var(--ease-settle);
+}
+
+.about-flip-scene[data-flipped='true'] .about-flip-inner {
+  transform: rotateY(180deg);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  html[data-motion='full'] .about-flip-scene:hover .about-flip-inner,
+  html[data-motion='full'] .about-flip-scene:focus-within .about-flip-inner {
+    transform: rotateY(180deg);
+  }
+}
+
+.about-flip-face {
+  position: absolute;
+  inset: 0;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.about-flip-back {
+  transform: rotateY(180deg);
+}
+
+html[data-motion='calm'] .about-flip-inner,
+html[data-motion='off'] .about-flip-inner {
+  transform: none !important;
+  transform-style: flat;
+}
+
+html[data-motion='calm'] .about-flip-back,
+html[data-motion='off'] .about-flip-back {
+  transform: none !important;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms var(--ease-settle);
+}
+
+html[data-motion='calm'] .about-flip-scene[data-flipped='true'] .about-flip-back,
+html[data-motion='off'] .about-flip-scene[data-flipped='true'] .about-flip-back {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  html[data-motion='calm'] .about-flip-scene:hover .about-flip-back,
+  html[data-motion='calm'] .about-flip-scene:focus-within .about-flip-back {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
 /* Clean print layout for visibility reports */
 @media print {
   header,

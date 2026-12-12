@@ -40,6 +40,7 @@ import {
   type FirestoreProjectDoc,
   type FirestorePromptDoc,
 } from './firebase/repository.ts';
+import { AboutPage } from './about/AboutPage.tsx';
 import { LandingPage } from './landing/LandingPage.tsx';
 import { TopBar, type NavTab } from './layout/TopBar.tsx';
 import { WorkspaceShell } from './layout/WorkspaceShell.tsx';
@@ -120,6 +121,7 @@ interface SightlineWorkspaceProps {
   signInModalOpen: boolean;
   onOpenSignIn: () => void;
   onGoToLanding: () => void;
+  onGoToAbout: () => void;
 }
 
 const VALID_TABS: readonly NavTab[] = [
@@ -138,6 +140,7 @@ function SightlineWorkspace({
   signInModalOpen,
   onOpenSignIn,
   onGoToLanding,
+  onGoToAbout,
 }: SightlineWorkspaceProps) {
   const {
     user,
@@ -723,6 +726,7 @@ function SightlineWorkspace({
         onSignIn={handleSignIn}
         onSignOut={() => void handleSignOut()}
         onOpenPrivacy={() => setPrivacyModalOpen(true)}
+        onGoToAbout={onGoToAbout}
       />
 
       <WorkspaceShell
@@ -888,7 +892,15 @@ function SightlineWorkspace({
 }
 
 function SiteSeeingAppRouter() {
-  const { route, autoMock, tab, reportToken, navigateToLanding, navigateToApp } = useHashRoute();
+  const {
+    route,
+    autoMock,
+    tab,
+    reportToken,
+    navigateToLanding,
+    navigateToAbout,
+    navigateToApp,
+  } = useHashRoute();
   const {
     user,
     authReady,
@@ -969,11 +981,24 @@ function SiteSeeingAppRouter() {
           onTryDemo={handleTryDemoFromSignIn}
           onBackToLanding={navigateToLanding}
         />
+      ) : route === 'about' ? (
+        <AboutPage
+          onGoToLanding={navigateToLanding}
+          onOpenApp={navigateToApp}
+          onOpenSignIn={openSignInModal}
+          userEmail={user?.email ?? null}
+          userDisplayName={user?.displayName ?? null}
+          userPhotoURL={user?.photoURL ?? null}
+          authReady={authReady}
+          authBusy={authBusy}
+          onSignOut={() => void signOutAccount()}
+        />
       ) : route === 'landing' ? (
         <LandingPage
           onOpenApp={() => navigateToApp()}
           onTrySampleData={() => navigateToApp({ mock: true })}
           onOpenSignIn={openSignInModal}
+          onGoToAbout={navigateToAbout}
           userEmail={user?.email ?? null}
           userDisplayName={user?.displayName ?? null}
           userPhotoURL={user?.photoURL ?? null}
@@ -988,6 +1013,7 @@ function SiteSeeingAppRouter() {
           signInModalOpen={signInModalOpen}
           onOpenSignIn={openSignInModal}
           onGoToLanding={navigateToLanding}
+          onGoToAbout={navigateToAbout}
         />
       )}
 

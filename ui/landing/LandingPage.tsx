@@ -16,6 +16,7 @@ interface LandingPageProps {
   onOpenApp: () => void;
   onTrySampleData: () => void;
   onOpenSignIn: () => void;
+  onGoToAbout?: () => void;
   userEmail: string | null;
   userDisplayName: string | null;
   userPhotoURL: string | null;
@@ -98,6 +99,7 @@ export function LandingPage({
   onOpenApp,
   onTrySampleData,
   onOpenSignIn,
+  onGoToAbout,
   userEmail,
   userDisplayName,
   userPhotoURL,
@@ -293,6 +295,18 @@ export function LandingPage({
             >
               FAQ
             </button>
+            {onGoToAbout && (
+              <a
+                href="/about"
+                onClick={(e) => {
+                  e.preventDefault();
+                  onGoToAbout();
+                }}
+                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                About
+              </a>
+            )}
           </nav>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -528,6 +542,18 @@ export function LandingPage({
             >
               Who it is for
             </button>
+            {onGoToAbout && (
+              <a
+                href="/about"
+                onClick={(e) => {
+                  e.preventDefault();
+                  onGoToAbout();
+                }}
+                className="hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                About
+              </a>
+            )}
             <button
               type="button"
               onClick={onTrySampleData}

@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   Sparkles,
   Upload,
+  User,
 } from 'lucide-react';
 import { AccountAvatarMenu } from '../components/AccountAvatarMenu.tsx';
 import { BrandMark } from '../components/BrandMark.tsx';
@@ -44,6 +45,7 @@ interface TopBarProps {
   onSignIn: () => void;
   onSignOut: () => void;
   onOpenPrivacy?: () => void;
+  onGoToAbout?: () => void;
 }
 
 const PRIMARY_NAV_ITEMS: Array<{ id: Exclude<NavTab, 'methodology'>; label: string }> = [
@@ -79,6 +81,7 @@ export function TopBar({
   onSignIn,
   onSignOut,
   onOpenPrivacy,
+  onGoToAbout,
 }: TopBarProps) {
   const {
     preference: motionPref,
@@ -246,6 +249,20 @@ export function TopBar({
                   <BookOpen className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
                   <span>Methodology &amp; limits</span>
                 </button>
+                {onGoToAbout && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onGoToAbout();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-3 py-2 text-left text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  >
+                    <User className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
+                    <span>About the builder</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"
