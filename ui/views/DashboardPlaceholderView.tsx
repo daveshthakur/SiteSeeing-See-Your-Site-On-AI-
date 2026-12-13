@@ -1,18 +1,6 @@
-import { lazy, Suspense } from 'react';
 import { MAX_SETUP_PROMPTS } from '../../config/limits.ts';
 import type { SightlineProject } from '../../analysis/types.ts';
 import { HonestLimitsBanner } from '../components/HonestLimitsBanner.tsx';
-
-const ENABLE_DEV_TOOLS =
-  import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEV_TOOLS === 'true';
-
-const LazyAnalysisDebugPanel = ENABLE_DEV_TOOLS
-  ? lazy(() =>
-      import('../components/AnalysisDebugPanel.tsx').then((m) => ({
-        default: m.AnalysisDebugPanel,
-      }))
-    )
-  : null;
 
 interface DashboardPlaceholderViewProps {
   project: SightlineProject;
@@ -87,12 +75,6 @@ export function DashboardPlaceholderView({
           </button>
         </div>
       </section>
-
-      {ENABLE_DEV_TOOLS && LazyAnalysisDebugPanel && (
-        <Suspense fallback={null}>
-          <LazyAnalysisDebugPanel project={project} />
-        </Suspense>
-      )}
 
       <HonestLimitsBanner totalAnswers={project.answers.length} />
     </div>

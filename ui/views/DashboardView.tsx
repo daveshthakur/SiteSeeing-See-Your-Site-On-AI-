@@ -1,5 +1,5 @@
-import { lazy, Suspense, useMemo, useState } from 'react';
-import { ArrowRight, ArrowUpRight, Code2, Sparkles } from 'lucide-react';
+import { useMemo } from 'react';
+import { ArrowRight, ArrowUpRight, Sparkles } from 'lucide-react';
 import {
   buildDashboardReport,
   formatOfCount,
@@ -22,17 +22,6 @@ import { PlainTooltip } from '../components/PlainTooltip.tsx';
 import { RealityCheckPanel } from '../components/RealityCheckPanel.tsx';
 import { PrimaryActionButton } from '../components/TactileButtons.tsx';
 import { VarianceMeterSection } from '../components/VarianceMeterSection.tsx';
-
-const ENABLE_DEV_TOOLS =
-  import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEV_TOOLS === 'true';
-
-const LazyAnalysisDebugPanel = ENABLE_DEV_TOOLS
-  ? lazy(() =>
-      import('../components/AnalysisDebugPanel.tsx').then((m) => ({
-        default: m.AnalysisDebugPanel,
-      }))
-    )
-  : null;
 
 interface DashboardViewProps {
   project: SightlineProject;
@@ -75,9 +64,6 @@ export function DashboardView({
   onLoadMock,
   onInspectEvidence,
 }: DashboardViewProps) {
-  // Hidden by default per Phase 1C requirement
-  const [showDevTools, setShowDevTools] = useState(false);
-
   const report = useMemo(() => buildDashboardReport(project), [project]);
   const varianceRows = useMemo(() => buildVarianceMeter(project), [project]);
   const realityCheck = useMemo(() => buildRealityCheck(project), [project]);
@@ -798,32 +784,6 @@ export function DashboardView({
       </ScrollRevealSection>
 
       <HonestLimitsBanner totalAnswers={report.totalAnswers} />
-
-      {/* Developer tools toggle (development builds only; tree-shaken out of production) */}
-      {ENABLE_DEV_TOOLS && LazyAnalysisDebugPanel && (
-        <div className="border-t border-[var(--border-hairline)] pt-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <button
-              type="button"
-              onClick={() => setShowDevTools((v) => !v)}
-              aria-expanded={showDevTools}
-              className="inline-flex min-h-[34px] items-center gap-1.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              <Code2 className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Developer tools</span>
-              <span className="font-mono-data text-[11px]">
-                ({showDevTools ? 'hide' : 'show'})
-              </span>
-            </button>
-          </div>
-
-          {showDevTools && (
-            <Suspense fallback={null}>
-              <LazyAnalysisDebugPanel project={project} />
-            </Suspense>
-          )}
-        </div>
-      )}
     </div>
   );
 }

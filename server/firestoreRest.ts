@@ -33,6 +33,7 @@ export interface ServerAnswerRecord {
   urls: string[];
   batchId: string;
   note: string;
+  model?: string;
   createdAt: string;
 }
 
@@ -48,6 +49,7 @@ export interface SaveAnswerInput {
   urls: string[];
   batchId: string;
   note: string;
+  model?: string;
 }
 
 export interface DailyQuotaRecord {
@@ -63,6 +65,22 @@ export interface LiveRunStore {
   listProjectAnswers(uid: string, projectId: string): Promise<ServerAnswerRecord[]>;
   getDailyQuota(uid: string, dateUtc: string): Promise<DailyQuotaRecord>;
   saveDailyQuota(uid: string, dateUtc: string, used: number, docExists: boolean): Promise<void>;
+  reserveLiveQuota?(
+    uid: string,
+    dateUtc: string,
+    itemId: string,
+    cap: number
+  ): Promise<{ allowed: boolean; used: number; remaining: number; alreadyReserved: boolean }>;
+  commitLiveQuota?(
+    uid: string,
+    dateUtc: string,
+    itemId: string
+  ): Promise<{ committed: boolean; used: number }>;
+  refundLiveQuota?(
+    uid: string,
+    dateUtc: string,
+    itemId: string
+  ): Promise<{ refunded: boolean; used: number }>;
   saveAnswer(input: SaveAnswerInput): Promise<string>;
 }
 
@@ -249,6 +267,7 @@ export function createFirestoreRestStore(idToken: string): LiveRunStore {
           urls: readStringArray(d.fields, 'urls'),
           batchId: readString(d.fields, 'batchId'),
           note: readString(d.fields, 'note'),
+          model: readString(d.fields, 'model') || undefined,
           createdAt: readTimestamp(d.fields, 'createdAt'),
         }))
         .filter((a) => a.projectId === projectId);
@@ -285,10 +304,23 @@ export function createFirestoreRestStore(idToken: string): LiveRunStore {
       await serverQuotaStore.saveLiveDailyQuota(uid, dateUtc, used);
     },
 
+    async reserveLiveQuota(uid: string, dateUtc: string, itemId: string, cap: number) {
+      return serverQuotaStore.reserveLiveQuota(uid, dateUtc, itemId, cap);
+    },
+
+    async commitLiveQuota(uid: string, dateUtc: string, itemId: string) {
+      return serverQuotaStore.commitLiveQuota(uid, dateUtc, itemId);
+    },
+
+    async refundLiveQuota(uid: string, dateUtc: string, itemId: string) {
+      return serverQuotaStore.refundLiveQuota(uid, dateUtc, itemId);
+    },
+
     async saveAnswer(input: SaveAnswerInput): Promise<string> {
       const answerId = generateAnswerId();
       const docName = `${docsRoot}/answers/${answerId}`;
       const cleanUrls = sanitizeHttpUrlList(input.urls, 50, 2048);
+      const cleanModel = input.model?.trim().slice(0, 80);
 
       await requestJson(`${apiBase}:commit`, {
         method: 'POST',
@@ -315,6 +347,7 @@ export function createFirestoreRestStore(idToken: string): LiveRunStore {
                   },
                   batchId: { stringValue: input.batchId.trim().slice(0, 128) },
                   note: { stringValue: input.note.trim().slice(0, 500) },
+                  ...(cleanModel ? { model: { stringValue: cleanModel } } : {}),
                 },
               },
               updateTransforms: [{ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' }],

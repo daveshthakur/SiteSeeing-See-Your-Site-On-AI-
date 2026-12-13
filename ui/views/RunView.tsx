@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   BookmarkPlus,
   CheckCircle2,
+  ClipboardPaste,
   ExternalLink,
   LogIn,
   MessageSquareText,
@@ -21,6 +23,7 @@ import { toSafeHttpUrl } from '../../analysis/urlSafety.ts';
 import {
   CACHE_HOURS,
   DAILY_LIVE_ANSWER_CAP,
+  GEMINI_CONCURRENCY,
   MAX_PROMPTS_PER_RUN,
   MAX_SAMPLES_PER_PROMPT,
   USE_GROUNDING,
@@ -35,6 +38,16 @@ import {
   MotionSurface,
 } from '../components/MotionPrimitives.tsx';
 import { useToast } from '../components/ToastProvider.tsx';
+import {
+  applyRunStreamEvent,
+  formatBatchCompletionSummary,
+  formatErrorWithCode,
+  getRunItemStatusLabel,
+  slotKey,
+  type CircuitBreakerInfo,
+  type RunItemResult,
+  type StructuredErrorInfo,
+} from './runStreamState.ts';
 
 export interface QuotaResponse {
   dateUtc: string;
@@ -44,26 +57,35 @@ export interface QuotaResponse {
   resetsAtUtc: string;
   config?: {
     model: string;
+    fallbackModel?: string;
+    thinking?: string;
+    thinkingApplied?: string;
+    timeoutMs?: number;
     useGrounding: boolean;
     cacheHours: number;
     maxPromptsPerRun: number;
     maxSamplesPerPrompt: number;
     dailyLiveAnswerCap: number;
     concurrency: number;
+    minIntervalMs?: number;
   };
+  circuitBreaker?: CircuitBreakerInfo;
 }
 
-interface RunItemResult {
-  promptId: string;
-  promptText: string;
-  sampleNumber: number;
-  status: 'queued' | 'succeeded' | 'reused' | 'failed' | 'blocked_quota';
-  mode?: 'live_web' | 'model_memory';
-  answerId?: string;
-  reusedFromAnswerId?: string;
-  urls?: string[];
-  fallbackReason?: string;
+interface HealthCheckResponse {
+  ok: boolean;
+  code: string;
+  retryable?: boolean;
+  retryAfterSeconds?: number | null;
+  userMessage?: string;
   error?: string;
+  model?: string;
+  thinkingSetting?: string;
+  thinkingApplied?: string;
+  timeoutMs?: number;
+  durationMs?: number;
+  lastMeasuredLatencyMs?: number | null;
+  circuitBreaker?: CircuitBreakerInfo;
 }
 
 interface RunApiResponse {
@@ -72,12 +94,15 @@ interface RunApiResponse {
   engineLabel: string;
   requestedMode: 'live_web' | 'model_memory';
   quota: QuotaResponse;
+  circuitBreaker?: CircuitBreakerInfo;
   summary: {
     total: number;
     succeeded: number;
     reused: number;
     failed: number;
     fallbackCount: number;
+    primaryFailureCode?: string | null;
+    stoppedEarly?: boolean;
   };
   items: RunItemResult[];
 }
@@ -86,10 +111,14 @@ export interface AskLiveSample {
   sampleNumber: number;
   status: 'succeeded' | 'failed';
   mode?: 'live_web' | 'model_memory';
+  model?: string;
   text?: string;
   urls?: string[];
   fallbackReason?: string;
   error?: string;
+  errorCode?: string;
+  structuredError?: StructuredErrorInfo;
+  stoppedEarly?: boolean;
 }
 
 interface AskLiveResponse {
@@ -99,11 +128,14 @@ interface AskLiveResponse {
   question: string;
   requestedMode: 'live_web' | 'model_memory';
   quota: QuotaResponse;
+  circuitBreaker?: CircuitBreakerInfo;
   summary: {
     total: number;
     succeeded: number;
     failed: number;
     fallbackCount: number;
+    primaryFailureCode?: string | null;
+    stoppedEarly?: boolean;
   };
   samples: AskLiveSample[];
 }
@@ -116,6 +148,7 @@ interface RunViewProps {
   getIdToken: () => Promise<string | null>;
   onSignIn: () => void;
   onGoToSetup: () => void;
+  onGoToAnswers: () => void;
   onGoToDashboard: () => void;
   onInspectEvidence: (title: string, answerIds: string[], subtitle?: string) => void;
   onSaveAskLiveToProject: (payload: {
@@ -124,15 +157,12 @@ interface RunViewProps {
     samples: Array<{
       sampleNumber: number;
       mode: 'live_web' | 'model_memory';
+      model?: string;
       text: string;
       urls?: string[];
       fallbackReason?: string;
     }>;
   }) => Promise<{ createdPrompt: boolean; savedCount: number }>;
-}
-
-function slotKey(promptId: string, sampleNumber: number): string {
-  return `${promptId}::${sampleNumber}`;
 }
 
 export function RunView({
@@ -143,6 +173,7 @@ export function RunView({
   getIdToken,
   onSignIn,
   onGoToSetup,
+  onGoToAnswers,
   onGoToDashboard,
   onInspectEvidence,
   onSaveAskLiveToProject,
@@ -152,6 +183,10 @@ export function RunView({
   const [quota, setQuota] = useState<QuotaResponse | null>(null);
   const [quotaLoading, setQuotaLoading] = useState(false);
   const [quotaError, setQuotaError] = useState<string | null>(null);
+
+  // Diagnostic connection check state (GET /api/health/gemini)
+  const [healthChecking, setHealthChecking] = useState(false);
+  const [healthResult, setHealthResult] = useState<HealthCheckResponse | null>(null);
 
   // Batch Run state
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
@@ -220,12 +255,72 @@ export function RunView({
     void fetchQuota();
   }, [fetchQuota]);
 
+  const handleCheckConnection = async () => {
+    if (!isSignedIn || healthChecking) return;
+    setHealthChecking(true);
+    try {
+      const token = await getIdToken();
+      if (!token) {
+        setHealthResult({
+          ok: false,
+          code: 'AUTH_REQUIRED',
+          userMessage: 'Sign in with Google to check the Gemini connection.',
+        });
+        return;
+      }
+      const res = await fetch('/api/health/gemini', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<HealthCheckResponse>;
+      if (data.circuitBreaker) {
+        setQuota((prev) => (prev ? { ...prev, circuitBreaker: data.circuitBreaker } : prev));
+      }
+      setHealthResult((prev) => {
+        const measured =
+          typeof data.lastMeasuredLatencyMs === 'number'
+            ? data.lastMeasuredLatencyMs
+            : typeof data.durationMs === 'number' && data.durationMs > 0
+              ? data.durationMs
+              : prev?.lastMeasuredLatencyMs ?? null;
+        return {
+          ok: Boolean(data.ok && res.ok),
+          code: data.code ?? (res.ok ? 'OK' : 'UNKNOWN'),
+          retryable: data.retryable,
+          retryAfterSeconds: data.retryAfterSeconds ?? null,
+          userMessage:
+            data.userMessage ??
+            data.error ??
+            (res.ok ? 'Gemini connection OK.' : 'Unable to check Gemini connection.'),
+          model: data.model ?? quota?.config?.model,
+          thinkingSetting: data.thinkingSetting ?? quota?.config?.thinking,
+          thinkingApplied: data.thinkingApplied ?? quota?.config?.thinkingApplied,
+          timeoutMs: data.timeoutMs ?? quota?.config?.timeoutMs,
+          durationMs: data.durationMs,
+          lastMeasuredLatencyMs: measured,
+          circuitBreaker: data.circuitBreaker,
+        };
+      });
+    } catch {
+      setHealthResult({
+        ok: false,
+        code: 'NETWORK',
+        userMessage: 'Could not reach /api/health/gemini. Check your network connection.',
+      });
+    } finally {
+      setHealthChecking(false);
+    }
+  };
+
   const activeGrounding = quota?.config?.useGrounding ?? USE_GROUNDING;
+  const activeConcurrency = quota?.config?.concurrency ?? GEMINI_CONCURRENCY;
   const targetMode: 'live_web' | 'model_memory' = activeGrounding ? 'live_web' : 'model_memory';
   const usedToday = quota?.used ?? 0;
   const capToday = quota?.cap ?? DAILY_LIVE_ANSWER_CAP;
   const remainingToday = quota?.remaining ?? capToday;
   const cacheHours = quota?.config?.cacheHours ?? CACHE_HOURS;
+  const circuitBreaker = quota?.circuitBreaker;
+  const isCoolingDown = Boolean(circuitBreaker?.open);
 
   // Estimate how many answers could be reused from cache when checkbox is checked
   const estimatedBatchReuseCount = useMemo(() => {
@@ -275,6 +370,7 @@ export function RunView({
         total: number;
         items: Array<{ promptId: string; promptText: string; sampleNumber: number }>;
       }) => void;
+      onItemStart: (ev: { index: number; promptId: string; sampleNumber: number }) => void;
       onItem: (ev: { index: number; completed: number; total: number; item: RunItemResult }) => void;
       onDone: (result: RunApiResponse) => void;
     }
@@ -298,16 +394,25 @@ export function RunView({
     if (!res.ok) {
       const data = (await res.json().catch(() => ({}))) as {
         error?: string;
+        code?: string;
+        errorCode?: string;
+        userMessage?: string;
+        structuredError?: StructuredErrorInfo;
         quota?: QuotaResponse;
       };
       if (data.quota) setQuota(data.quota);
-      throw new Error(data.error || 'Unable to complete the live Gemini run.');
+      throw new Error(formatErrorWithCode(data));
     }
 
     // Standard JSON fallback if proxy buffered/non-ndjson
     if (!contentType.includes('ndjson') || !res.body) {
       const data = (await res.json()) as RunApiResponse;
-      if (data.quota) setQuota(data.quota);
+      if (data.quota) {
+        setQuota({
+          ...data.quota,
+          circuitBreaker: data.circuitBreaker ?? data.quota.circuitBreaker,
+        });
+      }
       handlers.onDone(data);
       return;
     }
@@ -326,19 +431,27 @@ export function RunView({
             total: number;
             items: Array<{ promptId: string; promptText: string; sampleNumber: number }>;
           }
+        | { type: 'item_start'; index: number; promptId: string; sampleNumber: number }
         | { type: 'item'; index: number; completed: number; total: number; item: RunItemResult }
         | { type: 'done'; result: RunApiResponse }
-        | { type: 'error'; error: string };
+        | { type: 'error'; error: string; structuredError?: StructuredErrorInfo };
 
       if (ev.type === 'start') {
         handlers.onStart(ev);
+      } else if (ev.type === 'item_start') {
+        handlers.onItemStart(ev);
       } else if (ev.type === 'item') {
         handlers.onItem(ev);
       } else if (ev.type === 'done') {
-        if (ev.result.quota) setQuota(ev.result.quota);
+        if (ev.result.quota) {
+          setQuota({
+            ...ev.result.quota,
+            circuitBreaker: ev.result.circuitBreaker ?? ev.result.quota.circuitBreaker,
+          });
+        }
         handlers.onDone(ev.result);
       } else if (ev.type === 'error') {
-        throw new Error(ev.error || 'Server error during live run.');
+        throw new Error(formatErrorWithCode({ error: ev.error, structuredError: ev.structuredError }));
       }
     };
 
@@ -383,44 +496,33 @@ export function RunView({
             setActiveBatchId(ev.batchId);
             setTotalPlannedCount(ev.total);
             setCompletedCount(0);
-            setBatchItems(
-              ev.items.map((item) => ({
-                promptId: item.promptId,
-                promptText: item.promptText,
-                sampleNumber: item.sampleNumber,
-                status: 'queued',
-              }))
-            );
+            setBatchItems((prev) => applyRunStreamEvent(prev, { type: 'start', ...ev }));
+          },
+          onItemStart: (ev) => {
+            setBatchItems((prev) => applyRunStreamEvent(prev, { type: 'item_start', ...ev }));
           },
           onItem: (ev) => {
             setCompletedCount(ev.completed);
             setTotalPlannedCount(ev.total);
-            setBatchItems((prev) => {
-              const next = [...prev];
-              if (ev.index >= 0 && ev.index < next.length) {
-                next[ev.index] = ev.item;
-              } else {
-                next.push(ev.item);
-              }
-              return next;
-            });
+            setBatchItems((prev) => applyRunStreamEvent(prev, { type: 'item', ...ev }));
           },
           onDone: (result) => {
             setActiveBatchId(result.batchId);
-            setBatchItems(result.items);
+            setBatchItems((prev) => applyRunStreamEvent(prev, { type: 'done', result }));
             setCompletedCount(result.items.length);
             setTotalPlannedCount(result.items.length);
+            const summaryLine = formatBatchCompletionSummary(result.items);
             if (result.summary.failed > 0) {
               notify({
                 tone: 'warning',
-                title: 'Batch completed with partial failures',
-                message: `${result.summary.succeeded} saved, ${result.summary.failed} failed. Succeeded answers are safely stored.`,
+                title: 'Batch completed with failures',
+                message: `${summaryLine}. Saved answers are kept in your project.`,
               });
             } else {
               notify({
                 tone: 'success',
                 title: 'Live batch saved',
-                message: `${result.summary.succeeded} saved${result.summary.reused > 0 ? `, ${result.summary.reused} reused` : ''}.`,
+                message: summaryLine,
               });
             }
           },
@@ -429,10 +531,10 @@ export function RunView({
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to run Gemini Flash right now.';
       setBatchError(msg);
-      const isCap = /cap|limit|remaining|daily/i.test(msg);
+      const isCap = /cap|limit|remaining|daily|cooling down/i.test(msg);
       notify({
         tone: isCap ? 'warning' : 'error',
-        title: isCap ? 'Daily live cap reached' : 'Live run error',
+        title: isCap ? 'Live run paused or capped' : 'Live run error',
         message: msg,
       });
     } finally {
@@ -456,6 +558,7 @@ export function RunView({
     () => batchItems.filter((item) => Boolean(item.fallbackReason)).length,
     [batchItems]
   );
+  const batchSummaryLine = useMemo(() => formatBatchCompletionSummary(batchItems), [batchItems]);
 
   const handleRetryFailed = async () => {
     if (!isSignedIn || !projectId || isMockMode || failedItems.length === 0) return;
@@ -472,7 +575,14 @@ export function RunView({
     setBatchItems((prev) =>
       prev.map((item) =>
         item.status === 'failed' && retrySlotSet.has(slotKey(item.promptId, item.sampleNumber))
-          ? { ...item, status: 'queued', error: undefined }
+          ? {
+              ...item,
+              status: 'queued',
+              error: undefined,
+              errorCode: undefined,
+              structuredError: undefined,
+              stoppedEarly: undefined,
+            }
           : item
       )
     );
@@ -491,35 +601,33 @@ export function RunView({
           onStart: () => {
             // Keep existing succeeded items intact
           },
+          onItemStart: (ev) => {
+            setBatchItems((prev) =>
+              applyRunStreamEvent(prev, { type: 'item_start', ...ev }, { matchBySlot: true })
+            );
+          },
           onItem: (ev) => {
             setCompletedCount(alreadyDoneCount + ev.completed);
             setBatchItems((prev) =>
-              prev.map((existing) =>
-                slotKey(existing.promptId, existing.sampleNumber) ===
-                slotKey(ev.item.promptId, ev.item.sampleNumber)
-                  ? ev.item
-                  : existing
-              )
+              applyRunStreamEvent(prev, { type: 'item', ...ev }, { matchBySlot: true })
             );
           },
           onDone: (result) => {
-            const byKey = new Map(
-              result.items.map((item) => [slotKey(item.promptId, item.sampleNumber), item])
-            );
             setBatchItems((prev) =>
-              prev.map((existing) => byKey.get(slotKey(existing.promptId, existing.sampleNumber)) ?? existing)
+              applyRunStreamEvent(prev, { type: 'done', result }, { matchBySlot: true })
             );
             setCompletedCount(batchItems.length);
           },
         }
       );
     } catch (err) {
-      setBatchError(err instanceof Error ? err.message : 'Unable to retry failed items right now.');
-      // Restore failed state on any slots still marked queued if request aborted before starting
+      const msg = err instanceof Error ? err.message : 'Unable to retry failed items right now.';
+      setBatchError(msg);
+      // Restore failed state on any slots still marked queued/running if request aborted
       setBatchItems((prev) =>
         prev.map((item) =>
-          item.status === 'queued'
-            ? { ...item, status: 'failed', error: err instanceof Error ? err.message : 'Retry blocked.' }
+          item.status === 'queued' || item.status === 'running'
+            ? { ...item, status: 'failed', error: msg }
             : item
         )
       );
@@ -564,20 +672,27 @@ export function RunView({
 
       const data = (await res.json()) as Partial<AskLiveResponse> & {
         error?: string;
+        code?: string;
+        errorCode?: string;
+        userMessage?: string;
+        structuredError?: StructuredErrorInfo;
         quota?: QuotaResponse;
       };
 
       if (data.quota) {
-        setQuota(data.quota);
+        setQuota({
+          ...data.quota,
+          circuitBreaker: data.circuitBreaker ?? data.quota.circuitBreaker,
+        });
       }
 
       if (!res.ok) {
-        const msg = data.error || 'Unable to run Ask-it-live right now.';
+        const msg = formatErrorWithCode(data);
         setAskError(msg);
-        const isCap = /cap|limit|remaining|daily/i.test(msg);
+        const isCap = /cap|limit|remaining|daily|cooling down/i.test(msg);
         notify({
           tone: isCap ? 'warning' : 'error',
-          title: isCap ? 'Daily live cap reached' : 'Ask-it-live error',
+          title: isCap ? 'Ask-it-live paused or capped' : 'Ask-it-live error',
           message: msg,
         });
         return;
@@ -585,7 +700,7 @@ export function RunView({
 
       setAskResult(data as AskLiveResponse);
     } catch {
-      const msg = 'Network error while calling /api/ask-live. Please try again.';
+      const msg = 'Network error while calling /api/ask-live. Please try again. [NETWORK]';
       setAskError(msg);
       notify({ tone: 'error', title: 'Network error', message: msg });
     } finally {
@@ -611,6 +726,7 @@ export function RunView({
         samples: succeeded.map((s) => ({
           sampleNumber: s.sampleNumber,
           mode: s.mode,
+          model: s.model,
           text: s.text,
           urls: s.urls,
           fallbackReason: s.fallbackReason,
@@ -667,27 +783,125 @@ export function RunView({
         </div>
 
         {isSignedIn && (
-          <div className="flex items-center gap-3 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2.5 shrink-0">
-            <div className="text-right">
-              <p className="font-mono-data text-xs font-medium text-[var(--text-primary)]">
-                Daily quota: {usedToday} of {capToday} used
-              </p>
-              <p className="font-mono-data text-[11px] text-[var(--text-muted)]">
-                {remainingToday} left today · resets 00:00 UTC
-              </p>
-            </div>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <button
               type="button"
-              onClick={() => void fetchQuota()}
-              disabled={quotaLoading}
-              aria-label="Refresh daily quota"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] border border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-50 cursor-pointer"
+              onClick={() => void handleCheckConnection()}
+              disabled={healthChecking}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50 cursor-pointer whitespace-nowrap"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${quotaLoading ? 'animate-spin' : ''}`} />
+              <Activity
+                className={`h-3.5 w-3.5 ${healthChecking ? 'animate-pulse text-[var(--accent)]' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{healthChecking ? 'Checking…' : 'Check connection'}</span>
             </button>
+
+            <div className="flex items-center gap-3 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2.5">
+              <div className="text-right">
+                <p className="font-mono-data text-xs font-medium text-[var(--text-primary)]">
+                  Daily quota: {usedToday} of {capToday} used
+                </p>
+                <p className="font-mono-data text-[11px] text-[var(--text-muted)]">
+                  {remainingToday} left today · resets 00:00 UTC
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void fetchQuota()}
+                disabled={quotaLoading}
+                aria-label="Refresh daily quota"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] border border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${quotaLoading ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
           </div>
         )}
       </div>
+
+      {healthResult && (
+        <div
+          role={healthResult.ok ? 'status' : 'alert'}
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border px-4 py-3 text-xs ${
+            healthResult.ok
+              ? 'border-[var(--signal-present)]/45 bg-[var(--bg-surface)] text-[var(--signal-present)]'
+              : 'border-[var(--signal-absent)]/50 bg-[var(--bg-surface)] text-[var(--signal-absent)]'
+          }`}
+        >
+          <div className="flex items-start gap-2.5">
+            {healthResult.ok ? (
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            ) : (
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            )}
+            <div className="space-y-1">
+              <p>
+                {healthResult.ok ? (
+                  <>
+                    <strong className="font-mono-data font-semibold">OK</strong> —{' '}
+                    {healthResult.userMessage || 'Gemini connection succeeded.'}
+                  </>
+                ) : (
+                  formatErrorWithCode({
+                    userMessage: healthResult.userMessage,
+                    error: healthResult.error,
+                    code: healthResult.code,
+                  })
+                )}
+              </p>
+              <p className="font-mono-data text-[11px] text-[var(--text-muted)]">
+                Model: {healthResult.model ?? quota?.config?.model ?? 'configured'} · Thinking:{' '}
+                {healthResult.thinkingSetting ?? quota?.config?.thinking ?? 'lowest'}
+                {healthResult.thinkingApplied ? ` (${healthResult.thinkingApplied})` : ''} · Last
+                latency:{' '}
+                {typeof healthResult.lastMeasuredLatencyMs === 'number'
+                  ? `${healthResult.lastMeasuredLatencyMs}ms`
+                  : typeof healthResult.durationMs === 'number' && healthResult.durationMs > 0
+                    ? `${healthResult.durationMs}ms`
+                    : '—'}
+              </p>
+            </div>
+          </div>
+          {!healthResult.ok && (
+            <button
+              type="button"
+              onClick={onGoToAnswers}
+              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)] cursor-pointer whitespace-nowrap"
+            >
+              <ClipboardPaste className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Paste answers instead</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {isCoolingDown && circuitBreaker && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--signal-caution)]/60 bg-[var(--bg-surface)] px-4 py-3 text-xs text-[var(--text-primary)]"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle
+              className="mt-0.5 h-4 w-4 shrink-0 text-[var(--signal-caution)]"
+              aria-hidden="true"
+            />
+            <span>
+              <strong className="font-semibold">Gemini is cooling down</strong> after consecutive
+              upstream errors. New live calls are paused for{' '}
+              <span className="font-mono-data">{circuitBreaker.cooldownRemainingSeconds}s</span>.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onGoToAnswers}
+            className="inline-flex min-h-[32px] items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)] cursor-pointer whitespace-nowrap"
+          >
+            <ClipboardPaste className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Paste answers instead</span>
+          </button>
+        </div>
+      )}
 
       {quotaError && (
         <div
@@ -902,7 +1116,7 @@ export function RunView({
                     <>
                       {selectedIds.length} {selectedIds.length === 1 ? 'prompt' : 'prompts'} ×{' '}
                       {samplesPerPrompt} {samplesPerPrompt === 1 ? 'sample' : 'samples'} ·
-                      concurrency 2 · saved as <ModeTag mode={targetMode} />
+                      concurrency {activeConcurrency} · saved as <ModeTag mode={targetMode} />
                     </>
                   )}
                 </p>
@@ -926,10 +1140,20 @@ export function RunView({
             {batchError && (
               <div
                 role="alert"
-                className="flex items-start gap-2.5 rounded-[var(--radius-md)] border border-[var(--signal-absent)]/50 bg-[var(--bg-canvas)] px-4 py-3 text-xs text-[var(--signal-absent)]"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--signal-absent)]/50 bg-[var(--bg-canvas)] px-4 py-3 text-xs text-[var(--signal-absent)]"
               >
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{batchError}</span>
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{batchError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onGoToAnswers}
+                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)] cursor-pointer whitespace-nowrap"
+                >
+                  <ClipboardPaste className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Paste answers instead</span>
+                </button>
               </div>
             )}
 
@@ -990,26 +1214,34 @@ export function RunView({
                   />
                 </div>
 
-                {/* Partial failure recovery banner with targeted Retry button */}
+                {/* Partial failure recovery banner with targeted Retry failed only + Paste answers instead */}
                 {!batchRunning && !retryingFailed && failedItems.length > 0 && (
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--signal-caution)]/60 bg-[var(--bg-surface)] px-4 py-3 text-xs">
                     <p className="text-[var(--text-primary)]">
-                      <strong className="font-semibold">Partial failure:</strong>{' '}
-                      <span className="font-mono-data">{succeededItems.length}</span>{' '}
-                      {succeededItems.length === 1 ? 'answer remains' : 'answers remain'} safely
-                      saved in your project. Retry only the{' '}
-                      <span className="font-mono-data">{failedItems.length}</span> failed{' '}
-                      {failedItems.length === 1 ? 'item' : 'items'} without re-running succeeded
-                      ones.
+                      <strong className="font-mono-data font-semibold">{batchSummaryLine}</strong>
+                      {' — '}
+                      {succeededItems.length > 0
+                        ? 'saved answers remain in your project. Failed items did not consume daily quota (except safety blocks).'
+                        : 'failed items did not consume daily quota (except safety blocks).'}
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => void handleRetryFailed()}
-                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent)] px-3 py-1 text-xs font-semibold text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] cursor-pointer whitespace-nowrap"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Retry failed ({failedItems.length})</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={onGoToAnswers}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)] cursor-pointer whitespace-nowrap"
+                      >
+                        <ClipboardPaste className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Paste answers instead</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRetryFailed()}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent)] px-3 py-1 text-xs font-semibold text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] cursor-pointer whitespace-nowrap"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Retry failed only ({failedItems.length})</span>
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1034,15 +1266,24 @@ export function RunView({
                           <span className="font-mono-data text-[11px] text-[var(--text-muted)]">
                             Sample #{item.sampleNumber}
                           </span>
+                          {item.model && (
+                            <span className="font-mono-data text-[10px] text-[var(--text-muted)]">
+                              · {item.model}
+                            </span>
+                          )}
                         </div>
                         {item.fallbackReason && (
                           <p className="mt-0.5 text-[11px] text-[var(--signal-caution)]">
                             {item.fallbackReason}
                           </p>
                         )}
-                        {item.error && (
+                        {(item.error || item.structuredError) && (
                           <p className="mt-0.5 text-[11px] text-[var(--signal-absent)]">
-                            {item.error}
+                            {formatErrorWithCode({
+                              error: item.error,
+                              errorCode: item.errorCode,
+                              structuredError: item.structuredError,
+                            })}
                           </p>
                         )}
                       </div>
@@ -1072,10 +1313,12 @@ export function RunView({
                             className={`font-mono-data text-[11px] ${
                               item.status === 'failed'
                                 ? 'text-[var(--signal-absent)]'
-                                : 'text-[var(--text-muted)]'
+                                : item.status === 'running'
+                                  ? 'text-[var(--accent)]'
+                                  : 'text-[var(--text-muted)]'
                             }`}
                           >
-                            {item.status === 'queued' ? 'running…' : item.status}
+                            {getRunItemStatusLabel(item.status)}
                           </span>
                         )}
                       </div>
@@ -1192,10 +1435,20 @@ export function RunView({
         {askError && (
           <div
             role="alert"
-            className="flex items-start gap-2.5 rounded-[var(--radius-md)] border border-[var(--signal-absent)]/50 bg-[var(--bg-canvas)] px-4 py-3 text-xs text-[var(--signal-absent)]"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--signal-absent)]/50 bg-[var(--bg-canvas)] px-4 py-3 text-xs text-[var(--signal-absent)]"
           >
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{askError}</span>
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{askError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={onGoToAnswers}
+              className="inline-flex min-h-[32px] items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)] cursor-pointer whitespace-nowrap"
+            >
+              <ClipboardPaste className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Paste answers instead</span>
+            </button>
           </div>
         )}
 
@@ -1289,8 +1542,20 @@ export function RunView({
                         <span className="font-mono-data text-[var(--signal-absent)]">failed</span>
                       </div>
                       <p className="text-xs text-[var(--signal-absent)]">
-                        {sample.error || 'Unable to generate this sample.'}
+                        {formatErrorWithCode({
+                          error: sample.error || 'Unable to generate this sample.',
+                          errorCode: sample.errorCode,
+                          structuredError: sample.structuredError,
+                        })}
                       </p>
+                      <button
+                        type="button"
+                        onClick={onGoToAnswers}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                      >
+                        <ClipboardPaste className="h-3 w-3" aria-hidden="true" />
+                        <span>Paste answers instead</span>
+                      </button>
                     </article>
                   );
                 }
@@ -1319,9 +1584,16 @@ export function RunView({
                     className="flex flex-col rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
-                      <span className="font-mono-data text-xs font-medium text-[var(--text-primary)]">
-                        Sample #{sample.sampleNumber}
-                      </span>
+                      <div className="flex items-baseline gap-1.5">
+                        <span className="font-mono-data text-xs font-medium text-[var(--text-primary)]">
+                          Sample #{sample.sampleNumber}
+                        </span>
+                        {sample.model && (
+                          <span className="font-mono-data text-[10px] text-[var(--text-muted)]">
+                            · {sample.model}
+                          </span>
+                        )}
+                      </div>
                       {sample.mode && <ModeTag mode={sample.mode} />}
                     </div>
 

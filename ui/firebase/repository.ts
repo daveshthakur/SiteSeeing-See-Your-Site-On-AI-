@@ -74,6 +74,7 @@ export interface FirestoreAnswerDoc {
   urls: string[];
   batchId: string;
   note: string;
+  model?: string;
   createdAt: string;
 }
 
@@ -188,6 +189,7 @@ export function assembleSightlineProject(
       urls: a.urls,
       batchId: a.batchId || undefined,
       note: a.note || undefined,
+      model: a.model || undefined,
     }));
 
   return {
@@ -333,6 +335,7 @@ export function subscribeUserWorkspace(
           urls: Array.isArray(data.urls) ? data.urls.map(String) : [],
           batchId: String(data.batchId ?? ''),
           note: String(data.note ?? ''),
+          model: typeof data.model === 'string' && data.model.trim() ? data.model.trim() : undefined,
           createdAt: timestampToIso(data.createdAt),
         };
       });
@@ -679,6 +682,7 @@ export async function saveAskLiveAnswersToProject(params: {
   samples: Array<{
     sampleNumber: number;
     mode: 'live_web' | 'model_memory';
+    model?: string;
     text: string;
     urls?: string[];
     fallbackReason?: string;
@@ -748,9 +752,10 @@ export async function saveAskLiveAnswersToProject(params: {
 
     const assignedSampleNumber = Math.max(1, Math.min(1000, nextSample++));
     const note = truncate(sample.fallbackReason ?? 'Saved from Ask-it-live', 500);
+    const cleanModel = sample.model ? truncate(sample.model, 80) : '';
 
     ops.push((batch) => {
-      batch.set(doc(db, 'answers', answerId), {
+      const payload: Record<string, unknown> = {
         ownerUid: params.uid,
         projectId: params.projectId,
         promptId,
@@ -763,7 +768,11 @@ export async function saveAskLiveAnswersToProject(params: {
         batchId: cleanBatchId,
         note,
         createdAt: serverTimestamp(),
-      });
+      };
+      if (cleanModel) {
+        payload.model = cleanModel;
+      }
+      batch.set(doc(db, 'answers', answerId), payload);
     });
   }
 

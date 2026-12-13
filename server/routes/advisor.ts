@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import {
   ADVISOR_SYSTEM_INSTRUCTION,
@@ -17,7 +17,9 @@ import {
   GEMINI_GLOBAL_DAILY_CEILING,
 } from '../../config/limits.ts';
 import { ADVISOR_GEMINI_MODEL } from '../../config/models.ts';
+import { withTimeout } from '../../engines/retry.ts';
 import { AuthError, verifyFirebaseIdToken, type VerifiedFirebaseUser } from '../firebaseAuth.ts';
+import { loadGeminiRuntimeConfig, resolveThinkingConfig } from '../geminiConfig.ts';
 import {
   assembleServerSightlineProject,
   createFeatureDFirestoreStore,
@@ -93,16 +95,19 @@ const defaultAdvisorGenerate: AdvisorGenerateFn = async ({
   contents,
 }) => {
   const ai = getAdvisorGeminiClient();
-  const response = await ai.models.generateContent({
-    model,
-    contents,
-    config: {
-      systemInstruction,
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.LOW,
+  const cfg = loadGeminiRuntimeConfig();
+  const resolvedThinking = resolveThinkingConfig(model, cfg.geminiThinking);
+  const response = await withTimeout(
+    ai.models.generateContent({
+      model,
+      contents,
+      config: {
+        systemInstruction,
+        ...(resolvedThinking.thinkingConfig ? { thinkingConfig: resolvedThinking.thinkingConfig } : {}),
       },
-    },
-  });
+    }),
+    cfg.geminiTimeoutMs
+  );
   return response.text ?? '';
 };
 

@@ -306,23 +306,16 @@ export class ApplicationFirewall {
       }
     }
 
-    // 5. Exploit injection probes in URL path, query string, and key attacker-controlled headers
-    const inspectableHeaders = [
-      req.get('user-agent') ?? '',
-      req.get('referer') ?? '',
-      req.get('x-forwarded-host') ?? '',
-    ].filter(Boolean);
-
-    const injectionTargets = [
+    // 5. Exploit injection probes in URL path & query string, plus JNDI probes in key headers
+    const urlInjectionTargets = [
       pathname,
       decodedPath,
       query,
       decodedQuery,
       doubleDecodedQuery,
-      ...inspectableHeaders,
     ];
 
-    for (const target of injectionTargets) {
+    for (const target of urlInjectionTargets) {
       if (!target) continue;
       for (const rule of INJECTION_PATTERNS) {
         if (rule.regex.test(target)) {
@@ -335,6 +328,26 @@ export class ApplicationFirewall {
             severity: 'high',
           };
         }
+      }
+    }
+
+    const headerTargets = [
+      req.get('user-agent') ?? '',
+      req.get('referer') ?? '',
+      req.get('x-forwarded-host') ?? '',
+    ].filter(Boolean);
+
+    const jndiRule = INJECTION_PATTERNS[0];
+    for (const headerVal of headerTargets) {
+      if (jndiRule && jndiRule.regex.test(headerVal)) {
+        return {
+          allowed: false,
+          ruleId: jndiRule.id,
+          statusCode: 403,
+          code: 'WAF_BLOCKED',
+          message: 'Request blocked by security policy.',
+          severity: 'high',
+        };
       }
     }
 

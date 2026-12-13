@@ -255,7 +255,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerUid', 'projectId', 'promptId', 'promptText', 'engine',
-          'mode', 'sampleNumber', 'text', 'urls', 'batchId', 'note', 'createdAt'
+          'mode', 'sampleNumber', 'text', 'urls', 'batchId', 'note', 'model', 'createdAt'
         ])
         && data.ownerUid is string
         && isValidId(data.ownerUid)
@@ -274,6 +274,7 @@ service cloud.firestore {
         && (data.urls.size() == 0 || isValidHttpUrl(data.urls[0]))
         && data.batchId is string && data.batchId.size() <= 128
         && data.note is string && data.note.size() <= 500
+        && (!('model' in data) || (data.model is string && data.model.size() <= 80))
         && data.createdAt is timestamp;
     }
 

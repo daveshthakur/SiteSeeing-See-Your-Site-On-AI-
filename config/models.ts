@@ -1,6 +1,7 @@
 import type { AnswerMode, AssistantSource, PastedEngineLabel } from '../analysis/types.ts';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
+export const FALLBACK_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const ADVISOR_GEMINI_MODEL = 'gemini-4-hydrogen';
 
 export const PASTED_ENGINE_LABELS: readonly PastedEngineLabel[] = [

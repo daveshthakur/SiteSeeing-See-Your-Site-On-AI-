@@ -686,6 +686,7 @@ function SightlineWorkspace({
     samples: Array<{
       sampleNumber: number;
       mode: 'live_web' | 'model_memory';
+      model?: string;
       text: string;
       urls?: string[];
       fallbackReason?: string;
@@ -770,6 +771,7 @@ function SightlineWorkspace({
               getIdToken={async () => (user ? user.getIdToken() : null)}
               onSignIn={handleSignIn}
               onGoToSetup={() => setActiveTab('setup')}
+              onGoToAnswers={() => setActiveTab('answers')}
               onGoToDashboard={() => setActiveTab('dashboard')}
               onInspectEvidence={handleInspectEvidence}
               onSaveAskLiveToProject={handleSaveAskLiveToProject}

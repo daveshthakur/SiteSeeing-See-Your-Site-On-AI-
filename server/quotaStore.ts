@@ -9,9 +9,13 @@ const SAFE_DATE_REGEX = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
 const MAX_COUNTER_VALUE = 1000;
 const RETENTION_DAYS = 14;
 const MAX_QUOTA_FILE_BYTES = 256 * 1024;
+const MAX_RESERVATION_KEYS = 200;
+
+export type QuotaReservationStatus = 'reserved' | 'committed' | 'refunded';
 
 export interface ServerLiveQuotaEntry {
   used: number;
+  reservations?: Record<string, QuotaReservationStatus>;
   updatedAt: string;
 }
 
@@ -28,9 +32,29 @@ interface UserQuotaDiskState {
   featureByDateKey: Record<string, ServerFeatureQuotaEntry>;
 }
 
+export interface LiveQuotaReserveResult {
+  allowed: boolean;
+  used: number;
+  remaining: number;
+  alreadyReserved: boolean;
+}
+
+export interface LiveQuotaRefundResult {
+  refunded: boolean;
+  used: number;
+}
+
 export interface ServerQuotaStore {
   getLiveDailyQuota(uid: string, dateUtc: string): Promise<{ used: number; exists: boolean }>;
   saveLiveDailyQuota(uid: string, dateUtc: string, used: number): Promise<number>;
+  reserveLiveQuota(
+    uid: string,
+    dateUtc: string,
+    itemId: string,
+    cap: number
+  ): Promise<LiveQuotaReserveResult>;
+  commitLiveQuota(uid: string, dateUtc: string, itemId: string): Promise<{ committed: boolean; used: number }>;
+  refundLiveQuota(uid: string, dateUtc: string, itemId: string): Promise<LiveQuotaRefundResult>;
   getFeatureDailyQuota(
     uid: string,
     dateKey: string
@@ -69,6 +93,14 @@ function assertSafeDateKey(dateKey: string): void {
   }
 }
 
+function trimReservations(
+  reservations: Record<string, QuotaReservationStatus>
+): Record<string, QuotaReservationStatus> {
+  const entries = Object.entries(reservations);
+  if (entries.length <= MAX_RESERVATION_KEYS) return reservations;
+  return Object.fromEntries(entries.slice(entries.length - MAX_RESERVATION_KEYS));
+}
+
 function emptyState(): UserQuotaDiskState {
   return {
     version: 1,
@@ -92,8 +124,8 @@ function pruneOldDates<T>(records: Record<string, T>, nowMs = Date.now()): Recor
 
 /**
  * Server-authoritative per-user daily quota store persisted atomically on the server.
- * Clients have zero write access to quota counters (Firestore client writes are denied
- * in firestore.rules) and all increments are enforced monotonically on the server.
+ * Supports idempotent per-itemId reserve/commit/refund accounting so failed calls
+ * never reduce "left today" while preventing concurrent cap bypass.
  */
 export function createServerQuotaStore(baseDir = DEFAULT_QUOTAS_DIR): ServerQuotaStore {
   const resolvedBaseDir = path.resolve(baseDir);
@@ -171,15 +203,133 @@ export function createServerQuotaStore(baseDir = DEFAULT_QUOTAS_DIR): ServerQuot
       assertSafeUid(uid);
       assertSafeDateKey(dateUtc);
       return serializeUserMutation(uid, (state) => {
-        const current = Object.prototype.hasOwnProperty.call(state.liveByDateUtc, dateUtc)
-          ? clampCounter(state.liveByDateUtc[dateUtc].used)
-          : 0;
+        const prev = Object.prototype.hasOwnProperty.call(state.liveByDateUtc, dateUtc)
+          ? state.liveByDateUtc[dateUtc]
+          : undefined;
+        const current = prev ? clampCounter(prev.used) : 0;
         const monotonicUsed = Math.max(current, clampCounter(used));
         state.liveByDateUtc[dateUtc] = {
           used: monotonicUsed,
+          reservations: prev?.reservations,
           updatedAt: new Date().toISOString(),
         };
         return monotonicUsed;
+      });
+    },
+
+    async reserveLiveQuota(
+      uid: string,
+      dateUtc: string,
+      itemId: string,
+      cap: number
+    ): Promise<LiveQuotaReserveResult> {
+      assertSafeUid(uid);
+      assertSafeDateKey(dateUtc);
+      const cleanItemId = itemId.trim().slice(0, 140);
+      const safeCap = Math.max(1, clampCounter(cap));
+
+      return serializeUserMutation(uid, (state) => {
+        const prev = Object.prototype.hasOwnProperty.call(state.liveByDateUtc, dateUtc)
+          ? state.liveByDateUtc[dateUtc]
+          : { used: 0, reservations: {}, updatedAt: new Date().toISOString() };
+        const currentUsed = clampCounter(prev.used);
+        const reservations = { ...(prev.reservations ?? {}) };
+        const existingStatus = Object.prototype.hasOwnProperty.call(reservations, cleanItemId)
+          ? reservations[cleanItemId]
+          : undefined;
+
+        if (existingStatus === 'reserved' || existingStatus === 'committed') {
+          return {
+            allowed: true,
+            used: currentUsed,
+            remaining: Math.max(0, safeCap - currentUsed),
+            alreadyReserved: true,
+          };
+        }
+
+        if (currentUsed + 1 > safeCap) {
+          return {
+            allowed: false,
+            used: currentUsed,
+            remaining: Math.max(0, safeCap - currentUsed),
+            alreadyReserved: false,
+          };
+        }
+
+        const nextUsed = clampCounter(currentUsed + 1);
+        reservations[cleanItemId] = 'reserved';
+        state.liveByDateUtc[dateUtc] = {
+          used: nextUsed,
+          reservations: trimReservations(reservations),
+          updatedAt: new Date().toISOString(),
+        };
+
+        return {
+          allowed: true,
+          used: nextUsed,
+          remaining: Math.max(0, safeCap - nextUsed),
+          alreadyReserved: false,
+        };
+      });
+    },
+
+    async commitLiveQuota(
+      uid: string,
+      dateUtc: string,
+      itemId: string
+    ): Promise<{ committed: boolean; used: number }> {
+      assertSafeUid(uid);
+      assertSafeDateKey(dateUtc);
+      const cleanItemId = itemId.trim().slice(0, 140);
+
+      return serializeUserMutation(uid, (state) => {
+        const prev = Object.prototype.hasOwnProperty.call(state.liveByDateUtc, dateUtc)
+          ? state.liveByDateUtc[dateUtc]
+          : undefined;
+        if (!prev) return { committed: false, used: 0 };
+
+        const reservations = { ...(prev.reservations ?? {}) };
+        if (reservations[cleanItemId] !== 'reserved') {
+          return { committed: false, used: clampCounter(prev.used) };
+        }
+        reservations[cleanItemId] = 'committed';
+        state.liveByDateUtc[dateUtc] = {
+          used: clampCounter(prev.used),
+          reservations: trimReservations(reservations),
+          updatedAt: new Date().toISOString(),
+        };
+        return { committed: true, used: clampCounter(prev.used) };
+      });
+    },
+
+    async refundLiveQuota(
+      uid: string,
+      dateUtc: string,
+      itemId: string
+    ): Promise<LiveQuotaRefundResult> {
+      assertSafeUid(uid);
+      assertSafeDateKey(dateUtc);
+      const cleanItemId = itemId.trim().slice(0, 140);
+
+      return serializeUserMutation(uid, (state) => {
+        const prev = Object.prototype.hasOwnProperty.call(state.liveByDateUtc, dateUtc)
+          ? state.liveByDateUtc[dateUtc]
+          : undefined;
+        if (!prev) return { refunded: false, used: 0 };
+
+        const reservations = { ...(prev.reservations ?? {}) };
+        if (reservations[cleanItemId] !== 'reserved') {
+          return { refunded: false, used: clampCounter(prev.used) };
+        }
+
+        const nextUsed = Math.max(0, clampCounter(prev.used) - 1);
+        reservations[cleanItemId] = 'refunded';
+        state.liveByDateUtc[dateUtc] = {
+          used: nextUsed,
+          reservations: trimReservations(reservations),
+          updatedAt: new Date().toISOString(),
+        };
+        return { refunded: true, used: nextUsed };
       });
     },
 

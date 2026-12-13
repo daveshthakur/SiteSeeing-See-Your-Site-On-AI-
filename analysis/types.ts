@@ -44,6 +44,7 @@ export interface PastedAnswerRecord {
   urls?: string[];
   batchId?: string;
   note?: string;
+  model?: string;
 }
 
 export interface SightlineProject {

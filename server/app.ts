@@ -1,6 +1,7 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { DailyLiveCapError } from '../engines/budget.ts';
 import { EngineConfigError } from '../engines/gemini.ts';
+import { GeminiError } from './geminiDiagnostics.ts';
 import { AppCheckError, createAppCheckMiddleware, type AppCheckDeps } from './appCheck.ts';
 import { ApplicationFirewall } from './firewall.ts';
 import {
@@ -287,8 +288,14 @@ export function createApiApp(deps: ApiAppDeps = {}) {
       });
       return;
     }
-    if (err instanceof EngineConfigError) {
-      res.status(err.statusCode).json({ error: err.message });
+    if (err instanceof GeminiError || err instanceof EngineConfigError) {
+      res.status(err.statusCode).json({
+        error: err.userMessage,
+        code: err.code,
+        retryable: err.retryable,
+        retryAfterSeconds: err.retryAfterSeconds,
+        userMessage: err.userMessage,
+      });
       return;
     }
     // Never log raw error messages (which may contain upstream URLs/tokens) or send stack traces to clients
