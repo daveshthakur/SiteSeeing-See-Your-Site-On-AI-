@@ -165,6 +165,7 @@ export function StoryOfOneAnswer({
         trigger: root,
         start: 'top 60%',
         end: 'bottom 40%',
+        invalidateOnRefresh: true,
         onEnter: () => setRailVisible(true),
         onEnterBack: () => setRailVisible(true),
         onLeave: () => setRailVisible(false),
@@ -175,11 +176,12 @@ export function StoryOfOneAnswer({
       const tl1 = gsap.timeline({
         scrollTrigger: {
           trigger: '#scene-1',
-          start: 'top top',
-          end: '+=115%',
+          start: 'top 66px',
+          end: '+=105%',
           pin: true,
-          scrub: 0.6,
+          scrub: 0.25,
           anticipatePin: 1,
+          invalidateOnRefresh: true,
           onEnter: () => setActiveSceneIdx(0),
           onEnterBack: () => setActiveSceneIdx(0),
         },
@@ -218,11 +220,12 @@ export function StoryOfOneAnswer({
       const tl2 = gsap.timeline({
         scrollTrigger: {
           trigger: '#scene-2',
-          start: 'top top',
-          end: '+=110%',
+          start: 'top 66px',
+          end: '+=100%',
           pin: true,
-          scrub: 0.6,
+          scrub: 0.25,
           anticipatePin: 1,
+          invalidateOnRefresh: true,
           onEnter: () => setActiveSceneIdx(1),
           onEnterBack: () => setActiveSceneIdx(1),
         },
@@ -231,7 +234,7 @@ export function StoryOfOneAnswer({
         .fromTo(
           '.s2-camera',
           { scale: 0.92, y: 18, opacity: 0.75 },
-          { scale: 1.06, y: 0, opacity: 1, duration: 1, ease: 'power1.inOut' },
+          { scale: 1.04, y: 0, opacity: 1, duration: 1, ease: 'power1.inOut' },
           0
         )
         .to(
@@ -261,11 +264,12 @@ export function StoryOfOneAnswer({
       const tl3 = gsap.timeline({
         scrollTrigger: {
           trigger: '#scene-3',
-          start: 'top top',
-          end: '+=140%',
+          start: 'top 66px',
+          end: '+=125%',
           pin: true,
-          scrub: 0.6,
+          scrub: 0.25,
           anticipatePin: 1,
+          invalidateOnRefresh: true,
           onEnter: () => setActiveSceneIdx(2),
           onEnterBack: () => setActiveSceneIdx(2),
         },
@@ -320,11 +324,12 @@ export function StoryOfOneAnswer({
       const tl4 = gsap.timeline({
         scrollTrigger: {
           trigger: '#scene-4',
-          start: 'top top',
-          end: '+=130%',
+          start: 'top 66px',
+          end: '+=115%',
           pin: true,
-          scrub: 0.6,
+          scrub: 0.25,
           anticipatePin: 1,
+          invalidateOnRefresh: true,
           onEnter: () => setActiveSceneIdx(3),
           onEnterBack: () => setActiveSceneIdx(3),
         },
@@ -365,11 +370,12 @@ export function StoryOfOneAnswer({
       const tl5 = gsap.timeline({
         scrollTrigger: {
           trigger: '#scene-5',
-          start: 'top top',
-          end: '+=130%',
+          start: 'top 66px',
+          end: '+=115%',
           pin: true,
-          scrub: 0.6,
+          scrub: 0.25,
           anticipatePin: 1,
+          invalidateOnRefresh: true,
           onEnter: () => setActiveSceneIdx(4),
           onEnterBack: () => setActiveSceneIdx(4),
         },
@@ -378,12 +384,12 @@ export function StoryOfOneAnswer({
         .fromTo(
           '.s5-constellation-zoom',
           { scale: 0.96, x: 0 },
-          { scale: 1.18, x: -12, duration: 0.55, ease: 'power2.inOut' },
+          { scale: 1.08, x: 0, duration: 0.55, ease: 'power2.inOut' },
           0.08
         )
         .fromTo(
           '.s5-drawer',
-          { x: 56, opacity: 0 },
+          { x: 48, opacity: 0 },
           { x: 0, opacity: 1, duration: 0.52, ease: 'power2.out' },
           0.26
         );
@@ -393,11 +399,12 @@ export function StoryOfOneAnswer({
       const tl6 = gsap.timeline({
         scrollTrigger: {
           trigger: '#scene-6',
-          start: 'top top',
-          end: '+=125%',
+          start: 'top 66px',
+          end: '+=115%',
           pin: true,
-          scrub: 0.6,
+          scrub: 0.25,
           anticipatePin: 1,
+          invalidateOnRefresh: true,
           onEnter: () => setActiveSceneIdx(5),
           onEnterBack: () => setActiveSceneIdx(5),
         },
@@ -411,14 +418,14 @@ export function StoryOfOneAnswer({
         )
         .fromTo(
           '.s6-turning-dot-amber',
-          { opacity: 0, scale: 0.6 },
-          { opacity: 1, scale: 1.15, duration: 0.35, ease: 'power2.out' },
+          { opacity: 0, scale: 0.6, transformOrigin: '50% 50%' },
+          { opacity: 1, scale: 1.15, transformOrigin: '50% 50%', duration: 0.35, ease: 'power2.out' },
           0.52
         )
         .fromTo(
           '.s6-turning-ring',
-          { opacity: 0, scale: 0.5 },
-          { opacity: 0.9, scale: 1.5, duration: 0.4, ease: 'power2.out' },
+          { opacity: 0, scale: 0.5, transformOrigin: '50% 50%' },
+          { opacity: 0.9, scale: 1.4, transformOrigin: '50% 50%', duration: 0.4, ease: 'power2.out' },
           0.52
         )
         .to(
@@ -446,11 +453,12 @@ export function StoryOfOneAnswer({
       const tl7 = gsap.timeline({
         scrollTrigger: {
           trigger: '#scene-7',
-          start: 'top top',
-          end: '+=100%',
+          start: 'top 66px',
+          end: '+=95%',
           pin: true,
-          scrub: 0.6,
+          scrub: 0.25,
           anticipatePin: 1,
+          invalidateOnRefresh: true,
           onEnter: () => setActiveSceneIdx(6),
           onEnterBack: () => setActiveSceneIdx(6),
         },
@@ -465,7 +473,13 @@ export function StoryOfOneAnswer({
       ScrollTrigger.refresh();
     }, root);
 
+    let fontReadyCancelled = false;
+    document.fonts?.ready?.then(() => {
+      if (!fontReadyCancelled) ScrollTrigger.refresh();
+    });
+
     return () => {
+      fontReadyCancelled = true;
       ctx.revert();
     };
   }, [enablePinnedStory]);
@@ -482,8 +496,8 @@ export function StoryOfOneAnswer({
       : {};
 
   const sceneFrameClass = enablePinnedStory
-    ? 'relative flex min-h-screen items-center border-b border-[var(--border-hairline)] py-16'
-    : 'relative border-b border-[var(--border-hairline)] py-14 sm:py-20';
+    ? 'relative flex min-h-[calc(100vh-66px)] items-center border-b border-[var(--border-hairline)] py-10 scroll-mt-[72px]'
+    : 'relative border-b border-[var(--border-hairline)] py-12 sm:py-16 scroll-mt-[72px]';
 
   const heroSample = STORY_ANSWERS[0];
 
@@ -504,10 +518,10 @@ export function StoryOfOneAnswer({
         id="scene-1"
         ref={heroRef}
         aria-labelledby="hero-heading"
-        className={`relative overflow-hidden border-b border-[var(--border-hairline)] ${
+        className={`relative overflow-hidden border-b border-[var(--border-hairline)] scroll-mt-[72px] ${
           enablePinnedStory
-            ? 'flex min-h-[calc(100vh-64px)] items-center py-12'
-            : 'pt-12 pb-16 sm:pt-16 sm:pb-24'
+            ? 'flex min-h-[calc(100vh-66px)] items-center py-10'
+            : 'pt-10 pb-14 sm:pt-14 sm:pb-20'
         }`}
       >
         {/* Interactive Cluster Field (60 desktop / 28 mobile; cursor cluster + click shockwave ring) */}
@@ -1187,24 +1201,24 @@ export function StoryOfOneAnswer({
                             fill="var(--accent-soft)"
                             stroke="var(--accent)"
                             strokeWidth="1.2"
-                            style={
-                              enablePinnedStory
-                                ? undefined
-                                : { opacity: showAmberInStacked ? 0.9 : 0 }
-                            }
-                            className="s6-turning-ring origin-center"
+                            style={{
+                              transformBox: 'fill-box',
+                              transformOrigin: 'center center',
+                              ...(enablePinnedStory ? {} : { opacity: showAmberInStacked ? 0.9 : 0 }),
+                            }}
+                            className="s6-turning-ring"
                           />
                           <circle
                             cx={ans.cx}
                             cy={ans.cy - 6}
                             r="8.5"
                             fill="var(--accent)"
-                            style={
-                              enablePinnedStory
-                                ? undefined
-                                : { opacity: showAmberInStacked ? 1 : 0 }
-                            }
-                            className="s6-turning-dot-amber origin-center"
+                            style={{
+                              transformBox: 'fill-box',
+                              transformOrigin: 'center center',
+                              ...(enablePinnedStory ? {} : { opacity: showAmberInStacked ? 1 : 0 }),
+                            }}
+                            className="s6-turning-dot-amber"
                           />
                         </>
                       )}

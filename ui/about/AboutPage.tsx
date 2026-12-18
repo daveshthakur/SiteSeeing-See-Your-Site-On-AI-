@@ -191,6 +191,7 @@ export function AboutPage({
   );
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
   const progressBarRef = useRef<HTMLDivElement>(null);
   const timelineWrapRef = useRef<HTMLDivElement>(null);
   const timelineSpineRef = useRef<HTMLDivElement>(null);
@@ -343,7 +344,8 @@ export function AboutPage({
                 trigger: parentSection,
                 start: 'top bottom',
                 end: 'bottom top',
-                scrub: 0.6,
+                scrub: 0.35,
+                invalidateOnRefresh: true,
               },
             }
           );
@@ -365,7 +367,8 @@ export function AboutPage({
                 trigger: timelineWrap,
                 start: 'top 72%',
                 end: 'bottom 68%',
-                scrub: 0.35,
+                scrub: 0.25,
+                invalidateOnRefresh: true,
               },
             }
           );
@@ -379,24 +382,69 @@ export function AboutPage({
         ScrollTrigger.create({
           trigger: node,
           start: 'top 76%',
-          once: true,
+          invalidateOnRefresh: true,
           onEnter: () => {
+            setReachedStageIdx((prev) => Math.max(prev, idx));
+          },
+          onEnterBack: () => {
             setReachedStageIdx((prev) => Math.max(prev, idx));
           },
         });
       });
+
+      ScrollTrigger.refresh();
     }, root);
 
+    let fontReadyCancelled = false;
+    document.fonts?.ready?.then(() => {
+      if (!fontReadyCancelled) ScrollTrigger.refresh();
+    });
+
     return () => {
+      fontReadyCancelled = true;
       ctx.revert();
     };
   }, [enableRichDesktop, isFull, isOff]);
+
+  // Refresh ScrollTrigger & Lenis whenever a stage build note expands/collapses or main height changes
+  useEffect(() => {
+    if (isOff) return;
+    const rafId = requestAnimationFrame(() => {
+      lenisRef.current?.resize();
+      ScrollTrigger.refresh();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [expandedStageId, isOff]);
+
+  useEffect(() => {
+    if (isOff) return;
+    const mainEl = mainRef.current;
+    if (!mainEl || typeof ResizeObserver === 'undefined') return;
+
+    let rafId = 0;
+    const observer = new ResizeObserver(() => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        lenisRef.current?.resize();
+        ScrollTrigger.refresh();
+      });
+    });
+    observer.observe(mainEl);
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
+  }, [isOff]);
 
   const scrollToSection = useCallback(
     (id: string) => {
       const target = document.getElementById(id);
       if (!target) return;
       if (lenisRef.current && enableRichDesktop) {
+        lenisRef.current.resize();
+        ScrollTrigger.refresh();
         lenisRef.current.scrollTo(target, { offset: -72 });
       } else {
         target.scrollIntoView({ behavior: isOff ? 'auto' : 'smooth', block: 'start' });
@@ -579,13 +627,13 @@ export function AboutPage({
         </div>
       </header>
 
-      <main className="relative z-10">
+      <main ref={mainRef} className="relative z-10">
         {/* ===================================================================
             BAND 1: HERO — Name, Role, Tagline, Portrait + Parallax Rings, Scroll Cue
             =================================================================== */}
         <section
           aria-labelledby="about-hero-heading"
-          className="relative overflow-hidden border-b border-[var(--border-hairline)] py-16 sm:py-24"
+          className="relative overflow-hidden border-b border-[var(--border-hairline)] py-12 sm:py-16"
         >
           {/* Subtle parallax background geometry (Full desktop only) */}
           <div
@@ -675,7 +723,7 @@ export function AboutPage({
         <section
           id="why-siteseeing"
           aria-labelledby="why-heading"
-          className="relative overflow-hidden border-b border-[var(--border-hairline)] py-16 sm:py-24"
+          className="relative scroll-mt-[72px] overflow-hidden border-b border-[var(--border-hairline)] py-12 sm:py-16"
         >
           {/* Parallax architectural layers (Full desktop only) */}
           <div
@@ -724,7 +772,7 @@ export function AboutPage({
         <section
           id="research"
           aria-labelledby="research-heading"
-          className="border-b border-[var(--border-hairline)] py-16 sm:py-24"
+          className="scroll-mt-[72px] border-b border-[var(--border-hairline)] py-12 sm:py-16"
         >
           <div data-about-reveal className="mx-auto max-w-[1200px] px-4 sm:px-6">
             <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
@@ -803,7 +851,7 @@ export function AboutPage({
         <section
           id="features"
           aria-labelledby="features-heading"
-          className="border-b border-[var(--border-hairline)] py-16 sm:py-24"
+          className="scroll-mt-[72px] border-b border-[var(--border-hairline)] py-12 sm:py-16"
         >
           <div data-about-reveal className="mx-auto max-w-[1200px] px-4 sm:px-6">
             <div className="max-w-2xl">
@@ -917,7 +965,7 @@ export function AboutPage({
         <section
           id="see-it-in-action"
           aria-labelledby="constellation-heading"
-          className="border-b border-[var(--border-hairline)] py-16 sm:py-24"
+          className="scroll-mt-[72px] border-b border-[var(--border-hairline)] py-12 sm:py-16"
         >
           <div data-about-reveal className="mx-auto max-w-[1200px] px-4 sm:px-6">
             <div className="max-w-2xl">
@@ -949,7 +997,7 @@ export function AboutPage({
         <section
           id="journey"
           aria-labelledby="journey-heading"
-          className="border-b border-[var(--border-hairline)] py-16 sm:py-24"
+          className="scroll-mt-[72px] border-b border-[var(--border-hairline)] py-12 sm:py-16"
         >
           <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
             <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 lg:gap-12">
@@ -1035,7 +1083,7 @@ export function AboutPage({
                         key={stage.id}
                         id={stage.id}
                         data-journey-stage
-                        className="relative pl-10 sm:pl-12"
+                        className="relative scroll-mt-24 pl-10 sm:pl-12"
                       >
                         {/* Timeline Node (activates once when reached) */}
                         <span
@@ -1132,7 +1180,7 @@ export function AboutPage({
         <section
           id="principles"
           aria-labelledby="principles-heading"
-          className="border-b border-[var(--border-hairline)] py-16 sm:py-24"
+          className="scroll-mt-[72px] border-b border-[var(--border-hairline)] py-12 sm:py-16"
         >
           <div data-about-reveal className="mx-auto max-w-[1200px] px-4 sm:px-6">
             <div className="max-w-2xl">
@@ -1171,7 +1219,7 @@ export function AboutPage({
         <section
           ref={closingBandRef}
           aria-labelledby="closing-heading"
-          className="relative overflow-hidden py-16 sm:py-24"
+          className="relative scroll-mt-[72px] overflow-hidden py-12 sm:py-16"
         >
           {/* Single ambient animation strictly scoped to this band (pauses off-screen / hidden tab) */}
           <div aria-hidden="true" className="pointer-events-none absolute inset-0">

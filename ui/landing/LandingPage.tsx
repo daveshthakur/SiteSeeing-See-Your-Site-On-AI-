@@ -118,6 +118,7 @@ export function LandingPage({
 
   const progressBarRef = useRef<HTMLDivElement>(null);
   const heroRef = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
   const lenisRef = useRef<Lenis | null>(null);
 
   const enablePinnedStory = isFull && canPinDesktop;
@@ -221,12 +222,46 @@ export function LandingPage({
     };
   }, []);
 
+  // Refresh ScrollTrigger & Lenis whenever accordion state or main height changes
+  useEffect(() => {
+    if (!enablePinnedStory) return;
+    let rafId = requestAnimationFrame(() => {
+      lenisRef.current?.resize();
+      ScrollTrigger.refresh();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [enablePinnedStory, openLimitIdx, openFaqIdx]);
+
+  useEffect(() => {
+    if (!enablePinnedStory) return;
+    const mainEl = mainRef.current;
+    if (!mainEl || typeof ResizeObserver === 'undefined') return;
+
+    let rafId = 0;
+    const observer = new ResizeObserver(() => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        lenisRef.current?.resize();
+        ScrollTrigger.refresh();
+      });
+    });
+    observer.observe(mainEl);
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
+  }, [enablePinnedStory]);
+
   const scrollToSection = useCallback(
     (id: string) => {
       const target = document.getElementById(id);
       if (!target) return;
       if (lenisRef.current && enablePinnedStory) {
-        lenisRef.current.scrollTo(target, { offset: -64 });
+        lenisRef.current.resize();
+        ScrollTrigger.refresh();
+        lenisRef.current.scrollTo(target, { offset: -66 });
       } else {
         target.scrollIntoView({ behavior: isOff ? 'auto' : 'smooth', block: 'start' });
       }
@@ -380,7 +415,7 @@ export function LandingPage({
         </div>
       </header>
 
-      <main className="relative z-10">
+      <main ref={mainRef} className="relative z-10">
         {/* 7 Scroll-Driven Story Scenes ("The Story of One Answer") */}
         <StoryOfOneAnswer
           enablePinnedStory={enablePinnedStory}
@@ -394,7 +429,7 @@ export function LandingPage({
         <section
           id="who-it-is-for"
           aria-labelledby="audience-heading"
-          className="scroll-mt-20 py-16 sm:py-24"
+          className="scroll-mt-[72px] py-12 sm:py-16"
         >
           <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
             <div className="max-w-2xl">
@@ -407,7 +442,7 @@ export function LandingPage({
               </h2>
             </div>
 
-            <div className="mt-10 grid grid-cols-1 gap-5 md:grid-cols-3">
+            <div className="mt-8 grid grid-cols-1 gap-5 md:grid-cols-3">
               {AUDIENCE_CARDS.map((card) => (
                 <TiltSceneCard key={card.role}>
                   <article className="glass-card h-full rounded-xl p-6">
@@ -428,7 +463,7 @@ export function LandingPage({
         <section
           id="limits"
           aria-labelledby="limits-heading"
-          className="scroll-mt-20 py-16 sm:py-24"
+          className="scroll-mt-[72px] border-t border-[var(--border-hairline)] py-12 sm:py-16"
         >
           <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
             <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
@@ -478,46 +513,56 @@ export function LandingPage({
           </div>
         </section>
 
-        {/* Post-Story: FAQ Accordion (5 questions) */}
-        <section id="faq" aria-labelledby="faq-heading" className="scroll-mt-20 py-16 sm:py-24">
+        {/* Post-Story: FAQ Accordion (5 questions, 12-column split matching Limits above) */}
+        <section
+          id="faq"
+          aria-labelledby="faq-heading"
+          className="scroll-mt-[72px] border-t border-[var(--border-hairline)] py-12 sm:py-16"
+        >
           <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
-            <div className="max-w-2xl">
-              <p className="font-mono-data text-xs text-[var(--accent)]">FAQ</p>
-              <h2
-                id="faq-heading"
-                className="font-display mt-2 text-3xl font-medium tracking-tight text-[var(--text-primary)] sm:text-4xl"
-              >
-                Common questions
-              </h2>
-            </div>
+            <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
+              <div className="lg:col-span-5">
+                <p className="font-mono-data text-xs text-[var(--accent)]">FAQ</p>
+                <h2
+                  id="faq-heading"
+                  className="font-display mt-2 text-3xl font-medium tracking-tight text-[var(--text-primary)] sm:text-4xl"
+                >
+                  Common questions
+                </h2>
+                <p className="mt-3 text-sm leading-relaxed text-[var(--text-secondary)]">
+                  Clear answers on trying SiteSeeing without an account, which AI assistants you can
+                  check, and how your project data stays private.
+                </p>
+              </div>
 
-            <div className="mt-8 max-w-3xl space-y-3">
-              {FAQ_ITEMS.map((item, idx) => {
-                const open = openFaqIdx === idx;
-                return (
-                  <div key={item.q} className="glass-card rounded-xl overflow-hidden">
-                    <button
-                      type="button"
-                      aria-expanded={open}
-                      onClick={() => setOpenFaqIdx(open ? null : idx)}
-                      className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]/50 cursor-pointer transition-colors"
-                    >
-                      <span>{item.q}</span>
-                      <ChevronDown
-                        className={`h-4 w-4 shrink-0 text-[var(--accent)] transition-transform duration-200 ${
-                          open ? 'rotate-180' : ''
-                        }`}
-                        aria-hidden="true"
-                      />
-                    </button>
-                    {open && (
-                      <div className="border-t border-[var(--border-hairline)] px-5 py-4 text-sm leading-relaxed text-[var(--text-secondary)]">
-                        {item.a}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+              <div className="space-y-3 lg:col-span-7">
+                {FAQ_ITEMS.map((item, idx) => {
+                  const open = openFaqIdx === idx;
+                  return (
+                    <div key={item.q} className="glass-card rounded-xl overflow-hidden">
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        onClick={() => setOpenFaqIdx(open ? null : idx)}
+                        className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]/50 cursor-pointer transition-colors"
+                      >
+                        <span>{item.q}</span>
+                        <ChevronDown
+                          className={`h-4 w-4 shrink-0 text-[var(--accent)] transition-transform duration-200 ${
+                            open ? 'rotate-180' : ''
+                          }`}
+                          aria-hidden="true"
+                        />
+                      </button>
+                      {open && (
+                        <div className="border-t border-[var(--border-hairline)] px-5 py-4 text-sm leading-relaxed text-[var(--text-secondary)]">
+                          {item.a}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
         </section>
